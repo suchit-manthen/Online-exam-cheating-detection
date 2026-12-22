@@ -9,12 +9,15 @@ from flask_cors import CORS
 
 from config import Config
 from db.connection import check_db_health, init_db_pool
+from db.users import ensure_demo_users
 from routes.admin import admin_bp
+from routes.auth import auth_bp
 from routes.exam import exam_bp
 from routes.face_auth import bp as face_auth_bp
 from routes.frontend_events import frontend_bp
 from routes.proctoring import proctoring_bp
 from schemas import ValidationError
+from services.proctoring_service import get_store_stats
 
 
 def _configure_logging(level_name):
@@ -89,17 +92,18 @@ def create_app(config_class=Config):
 
     _register_error_handlers(app)
 
-    # Initialize pool lazily if DATABASE_URL is absent (e.g. during unit tests/imports)
     if app.config.get("DATABASE_URL"):
         init_db_pool(
             database_url=app.config["DATABASE_URL"],
             minconn=app.config["DB_POOL_MIN"],
             maxconn=app.config["DB_POOL_MAX"],
         )
+        if app.config.get("SEED_DEMO_USERS"):
+            ensure_demo_users()
 
     @app.route("/health", methods=["GET"])
     def health():
-        return jsonify({"status": "ok"})
+        return jsonify({"status": "ok", "state_store": get_store_stats()})
 
     @app.route("/ready", methods=["GET"])
     def ready():
@@ -107,6 +111,7 @@ def create_app(config_class=Config):
             return jsonify({"status": "ready", "database": "up"})
         return jsonify({"status": "not_ready", "database": "down"}), 503
 
+    app.register_blueprint(auth_bp)
     app.register_blueprint(exam_bp)
     app.register_blueprint(proctoring_bp)
     app.register_blueprint(frontend_bp)

@@ -92,9 +92,26 @@ def _crop_face_from_landmarks(frame, landmarks, padding=0.15):
 
 
 # --------------------------------------------------
+# FRAME RESIZING (Predictable CPU latency)
+# --------------------------------------------------
+MAX_FRAME_WIDTH = 640
+
+
+def normalize_frame(frame, max_width=MAX_FRAME_WIDTH):
+    if frame is None or frame.size == 0:
+        return frame
+    h, w = frame.shape[:2]
+    if w > max_width:
+        scale = max_width / float(w)
+        return cv2.resize(frame, (max_width, int(h * scale)), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+# --------------------------------------------------
 # SINGLE-PASS FACE ANALYSIS (HEAD + GAZE + OPTIONAL CROP)
 # --------------------------------------------------
 def analyze_face(frame, return_crop=False):
+    frame = normalize_frame(frame)
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
     with _mp_lock:

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { API_BASE } from "../config/api";
+import { authHeaders, clearAuth, getToken } from "../utils/auth";
 import Webcam from "../components/Webcam";
 import { questions } from "../data/questions";
 import { startTabMonitoring } from "../utils/monitor";
@@ -34,6 +35,10 @@ function Exam() {
 
   // ---------------- REUSE VERIFIED ATTEMPT ----------------
   useEffect(() => {
+    if (!getToken()) {
+      navigate("/", { replace: true });
+      return;
+    }
     if (!passedAttemptId) {
       navigate("/face-verify", { replace: true });
       return;
@@ -103,9 +108,15 @@ function Exam() {
     try {
       const res = await fetch(`${API_BASE}/log-event`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ event, attempt_id: attemptId })
       });
+
+      if (res.status === 401) {
+        clearAuth();
+        navigate("/", { replace: true });
+        return;
+      }
 
       const data = await res.json();
 
@@ -140,9 +151,15 @@ function Exam() {
     try {
       const res = await fetch(`${API_BASE}/analyze-frame`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ image, attempt_id: attemptId })
       });
+
+      if (res.status === 401) {
+        clearAuth();
+        navigate("/", { replace: true });
+        return;
+      }
 
       const data = await res.json();
 
@@ -184,8 +201,8 @@ function Exam() {
   const handleSubmit = async () => {
     await fetch(`${API_BASE}/end-exam`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ attempt_id: attemptId })
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ attempt_id: attemptId, answers })
     });
 
     await exitFullscreen();

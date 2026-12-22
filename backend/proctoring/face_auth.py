@@ -41,11 +41,15 @@ def cosine_distance(vec1, vec2):
     v1 = np.array(vec1, dtype=np.float32)
     v2 = np.array(vec2, dtype=np.float32)
 
-    denom = norm(v1) * norm(v2)
-    if denom == 0:
+    if v1.shape != v2.shape or v1.size == 0:
         return 1.0
 
-    return float(1 - np.dot(v1, v2) / denom)
+    denom = norm(v1) * norm(v2)
+    if denom == 0 or not np.isfinite(denom):
+        return 1.0
+
+    dist = float(1 - np.dot(v1, v2) / denom)
+    return dist if np.isfinite(dist) else 1.0
 
 
 def is_face_match(ref_embedding, curr_embedding):

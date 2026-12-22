@@ -57,8 +57,21 @@ class StartExamRequest:
 
 
 @dataclass(frozen=True)
+class LoginRequest:
+    email: str
+    password: str
+
+
+@dataclass(frozen=True)
+class RegisterRequest:
+    email: str
+    password: str
+
+
+@dataclass(frozen=True)
 class EndExamRequest:
     attempt_id: int
+    answers: dict
 
 
 @dataclass(frozen=True)
@@ -79,6 +92,26 @@ class AnalyzeFrameRequest:
     image: str
 
 
+def parse_login(data):
+    payload = _require_dict(data)
+    email = _parse_non_empty_str(payload.get("email"), "email", max_length=254).lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise ValidationError("email must be a valid email address")
+    password = _parse_non_empty_str(payload.get("password"), "password", max_length=128)
+    return LoginRequest(email=email, password=password)
+
+
+def parse_register(data):
+    payload = _require_dict(data)
+    email = _parse_non_empty_str(payload.get("email"), "email", max_length=254).lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise ValidationError("email must be a valid email address")
+    password = _parse_non_empty_str(payload.get("password"), "password", max_length=128)
+    if len(password) < 6:
+        raise ValidationError("password must be at least 6 characters long")
+    return RegisterRequest(email=email, password=password)
+
+
 def parse_start_exam(data):
     payload = _require_dict(data if data is not None else {})
     exam_id = payload.get("exam_id", "ai_exam_1")
@@ -87,7 +120,13 @@ def parse_start_exam(data):
 
 def parse_end_exam(data):
     payload = _require_dict(data)
-    return EndExamRequest(attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"))
+    answers = payload.get("answers")
+    if answers is not None and not isinstance(answers, dict):
+        raise ValidationError("answers must be an object")
+    return EndExamRequest(
+        attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
+        answers=answers or {},
+    )
 
 
 def parse_log_event(data):

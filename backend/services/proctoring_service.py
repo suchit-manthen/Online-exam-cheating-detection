@@ -1,8 +1,7 @@
 import logging
 import time
-from collections import defaultdict
-from threading import Lock
 
+from config import Config
 from db.attempts import (
     evaluate_attempt,
     get_face_embedding,
@@ -16,14 +15,13 @@ from proctoring.face_auth import (
     get_face_embedding as extract_embedding,
 )
 from proctoring.phone import detect_phone
+from services.state_store import InMemoryStateStore
 
 logger = logging.getLogger(__name__)
 
 # =================================================
 # THRESHOLDS & COOLDOWNS
 # =================================================
-# Clear visual events log immediately on first detection with a cooldown
-# so quick glances / phone checks between frames are never missed.
 NO_FACE_THRESHOLD = 2
 NO_FACE_COOLDOWN = 6
 
@@ -39,77 +37,33 @@ FACE_MISMATCH_CONSECUTIVE = 3
 IDENTITY_CHECK_INTERVAL_SECONDS = 5.0
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 
-# =================================================
-# IN-MEMORY STATE (Replace with StateStore / Redis later)
-# =================================================
-_state_lock = Lock()
-
-_last_face_seen = {}
-_no_face_counter = {}
-_last_no_face_logged = {}
-
-_multi_face_start_time = {}
-_last_multi_face_logged = {}
-
-_phone_start_time = {}
-_last_phone_logged = {}
-
-_head_start_time = {}
-_last_head_logged = {}
-
-_gaze_start_time = {}
-_last_gaze_logged = {}
-
-_face_mismatch_counter = defaultdict(int)
-_identity_warning_issued = set()
-
-# Caches to eliminate redundant DB round-trips & heavy DeepFace calls
-_embedding_cache = {}          # attempt_id -> embedding list (or False if confirmed None)
-_last_identity_check = {}      # attempt_id -> timestamp
-_last_heartbeat_sent = {}      # attempt_id -> timestamp
-_last_eval_cache = {}          # attempt_id -> {"status": ..., "warning": ...}
+# Bounded TTL StateStore (drop-in seam for RedisStateStore later)
+state_store = InMemoryStateStore(
+    ttl_seconds=Config.STATE_TTL_SECONDS,
+    max_entries=Config.MAX_TRACKED_ATTEMPTS,
+)
 
 
 def cache_face_embedding(attempt_id, embedding):
-    with _state_lock:
-        _embedding_cache[attempt_id] = embedding
+    state_store.set_cached_embedding(attempt_id, embedding)
 
 
 def _get_cached_embedding(attempt_id):
-    with _state_lock:
-        if attempt_id in _embedding_cache:
-            cached = _embedding_cache[attempt_id]
-            return None if cached is False else cached
-
+    hit, cached = state_store.get_cached_embedding(attempt_id)
+    if hit:
+        return cached
     embedding = get_face_embedding(attempt_id)
-    with _state_lock:
-        _embedding_cache[attempt_id] = embedding if embedding is not None else False
+    state_store.set_cached_embedding(attempt_id, embedding)
     return embedding
 
 
 def clear_attempt_state(attempt_id):
-    """Evict in-memory tracking state when an attempt closes."""
-    with _state_lock:
-        for mapping in (
-            _last_face_seen,
-            _no_face_counter,
-            _last_no_face_logged,
-            _multi_face_start_time,
-            _last_multi_face_logged,
-            _phone_start_time,
-            _last_phone_logged,
-            _head_start_time,
-            _last_head_logged,
-            _gaze_start_time,
-            _last_gaze_logged,
-            _face_mismatch_counter,
-            _embedding_cache,
-            _last_identity_check,
-            _last_heartbeat_sent,
-            _last_eval_cache,
-        ):
-            mapping.pop(attempt_id, None)
-        _identity_warning_issued.discard(attempt_id)
+    """Evict all cached tracking state when an attempt closes."""
+    state_store.clear_attempt(attempt_id)
+
+
+def get_store_stats():
+    return state_store.stats()
 
 
 def _merge_eval(response, eval_result):
@@ -124,12 +78,8 @@ def _merge_eval(response, eval_result):
 
 
 def _maybe_touch_heartbeat(attempt_id, now):
-    with _state_lock:
-        last_sent = _last_heartbeat_sent.get(attempt_id, 0)
-        if now - last_sent < HEARTBEAT_INTERVAL_SECONDS:
-            return
-        _last_heartbeat_sent[attempt_id] = now
-
+    if not state_store.try_acquire_cooldown(attempt_id, "__heartbeat__", HEARTBEAT_INTERVAL_SECONDS, now=now):
+        return
     try:
         touch_heartbeat(attempt_id)
     except Exception as exc:
@@ -137,27 +87,36 @@ def _maybe_touch_heartbeat(attempt_id, now):
 
 
 def _should_run_identity_check(attempt_id, now):
-    with _state_lock:
-        last_checked = _last_identity_check.get(attempt_id, 0)
-        return (now - last_checked) >= IDENTITY_CHECK_INTERVAL_SECONDS
+    return state_store.try_acquire_cooldown(attempt_id, "__identity_check__", IDENTITY_CHECK_INTERVAL_SECONDS, now=now)
+
+
+def _resolve_eval(attempt_id, logged_eval):
+    if logged_eval is not None:
+        state_store.update_state(attempt_id, {"last_eval": logged_eval})
+        return logged_eval
+
+    cached = state_store.get_state(attempt_id).get("last_eval")
+    if cached is not None:
+        return cached
+
+    evaluated = evaluate_attempt(attempt_id)
+    state_store.update_state(attempt_id, {"last_eval": evaluated})
+    return evaluated
 
 
 def process_frame(attempt_id, frame):
-    """Run AI checks on a frame, update proctoring state, log violations atomically."""
+    """Run AI checks on a frame, update StateStore, and log violations atomically."""
     now = time.time()
     _maybe_touch_heartbeat(attempt_id, now)
 
     stored_embedding = _get_cached_embedding(attempt_id)
     run_identity = stored_embedding is not None and _should_run_identity_check(attempt_id, now)
 
-    # Heavy AI inference stays outside the state lock (each model has its own lock)
     phone_detected = detect_phone(frame)
     face_result = analyze_face(frame, return_crop=run_identity)
 
     live_embedding = None
     if run_identity and face_result["faces"] == 1 and face_result.get("face_crop") is not None:
-        with _state_lock:
-            _last_identity_check[attempt_id] = now
         try:
             live_embedding = extract_embedding(face_result["face_crop"])
         except Exception as exc:
@@ -176,125 +135,74 @@ def process_frame(attempt_id, frame):
     }
 
     last_eval = None
-    logged_any = False
 
-    with _state_lock:
-        _last_face_seen.setdefault(attempt_id, now)
-        _no_face_counter.setdefault(attempt_id, 0)
+    # ---------------- PHONE ----------------
+    if phone_detected:
+        if state_store.try_acquire_cooldown(attempt_id, "PHONE_DETECTED", PHONE_COOLDOWN, now=now):
+            last_eval = log_event_and_evaluate("PHONE_DETECTED", attempt_id)
 
-        # ---------------- PHONE ----------------
-        if phone_detected:
-            last_logged = _last_phone_logged.get(attempt_id, 0)
-            if now - last_logged >= PHONE_COOLDOWN:
-                last_eval = log_event_and_evaluate("PHONE_DETECTED", attempt_id)
-                _last_phone_logged[attempt_id] = now
-                logged_any = True
+    event = face_result["event"]
+
+    # ---------------- NO FACE ----------------
+    if event == "NO_FACE":
+        count = state_store.increment_counter(attempt_id, "no_face", now=now)
+        if count >= NO_FACE_THRESHOLD and state_store.try_acquire_cooldown(attempt_id, "NO_FACE", NO_FACE_COOLDOWN, now=now):
+            last_eval = log_event_and_evaluate("NO_FACE", attempt_id)
+            state_store.reset_counter(attempt_id, "no_face")
+
+        _merge_eval(response, _resolve_eval(attempt_id, last_eval))
+        if response["status"] == "TERMINATED":
+            clear_attempt_state(attempt_id)
+        return response
+
+    state_store.reset_counter(attempt_id, "no_face")
+
+    # ---------------- MULTIPLE FACES ----------------
+    if event == "MULTIPLE_FACES":
+        if state_store.try_acquire_cooldown(attempt_id, "MULTIPLE_FACES", MULTIPLE_FACES_COOLDOWN, now=now):
+            last_eval = log_event_and_evaluate("MULTIPLE_FACES", attempt_id)
+
+        _merge_eval(response, _resolve_eval(attempt_id, last_eval))
+        if response["status"] == "TERMINATED":
+            clear_attempt_state(attempt_id)
+        return response
+
+    # ---------------- HEAD DIRECTION ----------------
+    if event in ("LOOKING_LEFT", "LOOKING_RIGHT"):
+        if state_store.try_acquire_cooldown(attempt_id, event, HEAD_COOLDOWN, now=now):
+            last_eval = log_event_and_evaluate(event, attempt_id)
+
+    # ---------------- GAZE DIRECTION ----------------
+    gaze_event = face_result.get("gaze_event")
+    if gaze_event in ("GAZE_LEFT", "GAZE_RIGHT"):
+        if state_store.try_acquire_cooldown(attempt_id, gaze_event, GAZE_COOLDOWN, now=now):
+            last_eval = log_event_and_evaluate(gaze_event, attempt_id)
+
+    # ---------------- IDENTITY VERIFICATION ----------------
+    if stored_embedding is not None and live_embedding is not None:
+        distance = cosine_distance(stored_embedding, live_embedding)
+        if distance > FACE_MISMATCH_THRESHOLD:
+            mismatches = state_store.increment_counter(attempt_id, "face_mismatch", now=now)
         else:
-            _phone_start_time.pop(attempt_id, None)
+            state_store.reset_counter(attempt_id, "face_mismatch")
+            mismatches = 0
 
-        event = face_result["event"]
-
-        # ---------------- NO FACE ----------------
-        if event == "NO_FACE":
-            _multi_face_start_time.pop(attempt_id, None)
-            _no_face_counter[attempt_id] += 1
-            last_logged = _last_no_face_logged.get(attempt_id, 0)
-            if _no_face_counter[attempt_id] >= NO_FACE_THRESHOLD and (now - last_logged >= NO_FACE_COOLDOWN):
-                last_eval = log_event_and_evaluate("NO_FACE", attempt_id)
-                _no_face_counter[attempt_id] = 0
-                _last_no_face_logged[attempt_id] = now
-                logged_any = True
-
-            if logged_any and last_eval is not None:
-                _last_eval_cache[attempt_id] = last_eval
-            eval_to_use = _last_eval_cache.get(attempt_id)
-            if eval_to_use is None:
-                eval_to_use = evaluate_attempt(attempt_id)
-                _last_eval_cache[attempt_id] = eval_to_use
-            _merge_eval(response, eval_to_use)
-            should_clear = response["status"] == "TERMINATED"
-        else:
-            _no_face_counter[attempt_id] = 0
-
-            # ---------------- MULTIPLE FACES ----------------
-            if event == "MULTIPLE_FACES":
-                last_logged = _last_multi_face_logged.get(attempt_id, 0)
-                if now - last_logged >= MULTIPLE_FACES_COOLDOWN:
-                    last_eval = log_event_and_evaluate("MULTIPLE_FACES", attempt_id)
-                    _last_multi_face_logged[attempt_id] = now
-                    logged_any = True
-
-                _head_start_time.pop(attempt_id, None)
-                _gaze_start_time.pop(attempt_id, None)
-                if logged_any and last_eval is not None:
-                    _last_eval_cache[attempt_id] = last_eval
-                eval_to_use = _last_eval_cache.get(attempt_id)
-                if eval_to_use is None:
-                    eval_to_use = evaluate_attempt(attempt_id)
-                    _last_eval_cache[attempt_id] = eval_to_use
-                _merge_eval(response, eval_to_use)
-                should_clear = response["status"] == "TERMINATED"
+        if mismatches >= FACE_MISMATCH_CONSECUTIVE:
+            warned = state_store.get_state(attempt_id).get("identity_warned", False)
+            if not warned:
+                last_eval = log_event_and_evaluate("IDENTITY_MISMATCH_WARNING", attempt_id)
+                state_store.update_state(attempt_id, {"identity_warned": True})
+                state_store.reset_counter(attempt_id, "face_mismatch")
+                response["warning"] = "IDENTITY_MISMATCH"
             else:
-                _multi_face_start_time.pop(attempt_id, None)
+                log_event_and_evaluate("FACE_MISMATCH", attempt_id)
+                terminate_attempt(attempt_id)
+                response["status"] = "TERMINATED"
+                response["termination_reason"] = "Terminated: Repeated Identity Mismatch"
+                clear_attempt_state(attempt_id)
+                return response
 
-                # ---------------- HEAD DIRECTION ----------------
-                current_head = event if event in ("LOOKING_LEFT", "LOOKING_RIGHT") else "CENTER"
-                if current_head != "CENTER":
-                    last_logged = _last_head_logged.get(attempt_id, 0)
-                    if now - last_logged >= HEAD_COOLDOWN:
-                        last_eval = log_event_and_evaluate(current_head, attempt_id)
-                        _last_head_logged[attempt_id] = now
-                        logged_any = True
-                else:
-                    _head_start_time.pop(attempt_id, None)
-
-                # ---------------- GAZE DIRECTION ----------------
-                gaze_event = face_result.get("gaze_event")
-                current_gaze = gaze_event if gaze_event in ("GAZE_LEFT", "GAZE_RIGHT") else "CENTER"
-                if current_gaze != "CENTER":
-                    last_logged = _last_gaze_logged.get(attempt_id, 0)
-                    if now - last_logged >= GAZE_COOLDOWN:
-                        last_eval = log_event_and_evaluate(current_gaze, attempt_id)
-                        _last_gaze_logged[attempt_id] = now
-                        logged_any = True
-                else:
-                    _gaze_start_time.pop(attempt_id, None)
-
-                # ---------------- IDENTITY VERIFICATION ----------------
-                terminated_by_identity = False
-                if stored_embedding is not None and live_embedding is not None:
-                    distance = cosine_distance(stored_embedding, live_embedding)
-                    if distance > FACE_MISMATCH_THRESHOLD:
-                        _face_mismatch_counter[attempt_id] += 1
-                    else:
-                        _face_mismatch_counter[attempt_id] = 0
-
-                    if _face_mismatch_counter[attempt_id] >= FACE_MISMATCH_CONSECUTIVE:
-                        if attempt_id not in _identity_warning_issued:
-                            last_eval = log_event_and_evaluate("IDENTITY_MISMATCH_WARNING", attempt_id)
-                            _identity_warning_issued.add(attempt_id)
-                            response["warning"] = "IDENTITY_MISMATCH"
-                            _face_mismatch_counter[attempt_id] = 0
-                            logged_any = True
-                        else:
-                            log_event_and_evaluate("FACE_MISMATCH", attempt_id)
-                            terminate_attempt(attempt_id)
-                            response["status"] = "TERMINATED"
-                            response["termination_reason"] = "Terminated: Repeated Identity Mismatch"
-                            terminated_by_identity = True
-
-                if not terminated_by_identity:
-                    if logged_any and last_eval is not None:
-                        _last_eval_cache[attempt_id] = last_eval
-                    eval_to_use = _last_eval_cache.get(attempt_id)
-                    if eval_to_use is None:
-                        eval_to_use = evaluate_attempt(attempt_id)
-                        _last_eval_cache[attempt_id] = eval_to_use
-                    _merge_eval(response, eval_to_use)
-
-                should_clear = response["status"] == "TERMINATED"
-
-    if should_clear:
+    _merge_eval(response, _resolve_eval(attempt_id, last_eval))
+    if response["status"] == "TERMINATED":
         clear_attempt_state(attempt_id)
-
     return response

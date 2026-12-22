@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { API_BASE } from "../config/api";
+import { setAuth } from "../utils/auth";
 
 // 1. Instructions:
 // For the best look, add this line to your index.css or index.html head:
@@ -9,27 +11,45 @@ function Login() {
   const navigate = useNavigate();
 
   const [role, setRole] = useState("student");
+  const [mode, setMode] = useState("login"); // "login" | "register"
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  const handleLogin = () => {
+  const handleLogin = async () => {
     setError("");
+    if (!email.trim() || !password) {
+      setError("Please enter your email and password.");
+      return;
+    }
 
-    if (
-      role === "student" &&
-      email === "student@example.com" &&
-      password === "exam123"
-    ) {
-      navigate("/face-verify");
-    } else if (
-      role === "admin" &&
-      email === "admin@example.com" &&
-      password === "admin123"
-    ) {
-      navigate("/admin");
-    } else {
-      setError("Invalid credentials");
+    setLoading(true);
+    try {
+      const endpoint = mode === "register" ? "/auth/register" : "/auth/login";
+      const res = await fetch(`${API_BASE}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data?.error?.message || "Authentication failed");
+        return;
+      }
+
+      setAuth(data.token, data.user);
+      if (data.user.role === "admin") {
+        navigate("/admin");
+      } else {
+        navigate("/face-verify");
+      }
+    } catch (err) {
+      console.error("Auth error:", err);
+      setError("Unable to reach authentication server.");
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -93,9 +113,32 @@ function Login() {
 
           {error && <p style={styles.error}>{error}</p>}
 
-          <button style={styles.loginBtn} onClick={handleLogin}>
-            Sign In
+          <button style={styles.loginBtn} onClick={handleLogin} disabled={loading}>
+            {loading ? "Please wait..." : mode === "register" ? "Create Student Account" : "Sign In"}
           </button>
+
+          {role === "student" && (
+            <p style={{ ...styles.demo, marginTop: 12 }}>
+              {mode === "login" ? "New student? " : "Already have an account? "}
+              <button
+                type="button"
+                onClick={() => {
+                  setMode(mode === "login" ? "register" : "login");
+                  setError("");
+                }}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "#4f46e5",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              >
+                {mode === "login" ? "Register here" : "Sign in"}
+              </button>
+            </p>
+          )}
 
           <p style={styles.demo}>
             Demo:{" "}

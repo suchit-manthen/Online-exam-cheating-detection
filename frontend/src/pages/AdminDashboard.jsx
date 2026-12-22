@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { API_BASE } from "../config/api";
+import { authHeaders, clearAuth, getToken } from "../utils/auth";
 
 // INSTRUCTIONS:
 // Ensure you have this font imported in your index.html or index.css:
@@ -19,7 +20,14 @@ function AdminDashboard() {
   const fetchAttempts = async () => {
     try {
       setError("");
-      const res = await fetch(`${API_BASE}/admin/attempts`);
+      const res = await fetch(`${API_BASE}/admin/attempts`, {
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearAuth();
+        navigate("/", { replace: true });
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Server returned ${res.status}`);
       }
@@ -34,10 +42,14 @@ function AdminDashboard() {
   };
 
   useEffect(() => {
+    if (!getToken()) {
+      navigate("/", { replace: true });
+      return;
+    }
     fetchAttempts();
     const interval = setInterval(fetchAttempts, 10000);
     return () => clearInterval(interval);
-  }, []);
+  }, [navigate]);
 
   const filteredAttempts = attempts.filter(a => {
     const matchesStatus = filter === "ALL" || a.status === filter;
@@ -52,6 +64,7 @@ function AdminDashboard() {
   const terminated = attempts.filter(a => a.status === "TERMINATED").length;
 
   const handleLogout = () => {
+    clearAuth();
     navigate("/");
   };
 

@@ -30,6 +30,35 @@ def attempt_exists(attempt_id):
         return cur.fetchone() is not None
 
 
+def get_attempt_owner(attempt_id):
+    """Return (user_id, exam_id) for ownership checks, or None if not found."""
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT user_id, exam_id FROM exam_attempts WHERE id = %s",
+            (attempt_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        return {"user_id": row[0], "exam_id": row[1]}
+
+
+def save_submission(attempt_id, answers, score, total_questions):
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO submissions (attempt_id, answers, score, total_questions, submitted_at)
+            VALUES (%s, %s, %s, %s, NOW())
+            ON CONFLICT (attempt_id) DO UPDATE
+                SET answers = EXCLUDED.answers,
+                    score = EXCLUDED.score,
+                    total_questions = EXCLUDED.total_questions,
+                    submitted_at = NOW()
+            """,
+            (attempt_id, json.dumps(answers or {}), score, total_questions),
+        )
+
+
 def _fetch_event_counts(cur, attempt_id):
     cur.execute(
         """

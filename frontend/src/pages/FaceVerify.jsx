@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Webcam from "react-webcam";
 import { API_BASE } from "../config/api";
+import { authHeaders, clearAuth, getToken } from "../utils/auth";
 import {
   enterFullscreen
 } from "../utils/fullscreen";
@@ -22,13 +23,26 @@ function FaceVerify() {
 
   // ---------------- START EXAM (Get ID) ----------------
   useEffect(() => {
+    if (!getToken()) {
+      navigate("/", { replace: true });
+      return;
+    }
+
     fetch(`${API_BASE}/start-exam`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ exam_id: "ai_exam_1" })
     })
-      .then(res => res.json())
+      .then(async res => {
+        if (res.status === 401) {
+          clearAuth();
+          navigate("/", { replace: true });
+          return null;
+        }
+        return res.json();
+      })
       .then(data => {
+        if (!data) return;
         setAttemptId(data.attempt_id);
         setExamInitializing(false);
       })
@@ -36,7 +50,7 @@ function FaceVerify() {
         setError("Failed to initialize exam session.");
         setExamInitializing(false);
       });
-  }, []);
+  }, [navigate]);
 
   // ---------------- CAPTURE & VERIFY ----------------
   const captureFace = async () => {
@@ -62,7 +76,7 @@ function FaceVerify() {
       // 🔥 STEP 2 — Send face to backend
       const res = await fetch(`${API_BASE}/capture-face`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           attempt_id: attemptId,
           frame: image

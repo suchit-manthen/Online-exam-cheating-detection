@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { API_BASE } from "../config/api";
+import { authHeaders, clearAuth, getToken } from "../utils/auth";
 
 // INSTRUCTIONS:
 // Ensure you have this font imported in your index.html or index.css:
@@ -14,7 +15,14 @@ function AttemptDetails() {
 
   const fetchDetails = async () => {
     try {
-      const res = await fetch(`${API_BASE}/admin/attempt/${id}/details`);
+      const res = await fetch(`${API_BASE}/admin/attempt/${id}/details`, {
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearAuth();
+        navigate("/", { replace: true });
+        return;
+      }
       if (!res.ok) {
         setData(null);
       } else {
@@ -29,8 +37,12 @@ function AttemptDetails() {
   };
 
   useEffect(() => {
+    if (!getToken()) {
+      navigate("/", { replace: true });
+      return;
+    }
     fetchDetails();
-  }, [id]);
+  }, [id, navigate]);
 
   if (loading) return <div style={styles.loading}>Loading attempt data...</div>;
   if (!data || !data.attempt) return <div style={styles.error}>Attempt not found.</div>;
