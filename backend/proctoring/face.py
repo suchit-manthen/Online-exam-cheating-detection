@@ -75,7 +75,8 @@ def analyze_face(frame):
             "faces": 0,
             "direction": "NONE",
             "event": "NO_FACE",
-            "gaze": "NONE"
+            "gaze": "NONE",
+            "gaze_event": None
         }
 
     if len(result.multi_face_landmarks) > 1:
@@ -83,7 +84,8 @@ def analyze_face(frame):
             "faces": len(result.multi_face_landmarks),
             "direction": "MULTIPLE",
             "event": "MULTIPLE_FACES",
-            "gaze": "NONE"
+            "gaze": "NONE",
+            "gaze_event": None
         }
 
     landmarks = result.multi_face_landmarks[0].landmark
@@ -101,6 +103,7 @@ def analyze_face(frame):
         "faces": 1,
         "direction": head_direction,
         "gaze": gaze_direction,
+        "gaze_event": gaze_event,
         "event": event
     }
 

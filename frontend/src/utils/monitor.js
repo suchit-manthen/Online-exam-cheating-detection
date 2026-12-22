@@ -1,13 +1,19 @@
 export const startTabMonitoring = (logEvent) => {
-  // Detect tab switch
-  document.addEventListener("visibilitychange", () => {
+  const handleVisibilityChange = () => {
     if (document.hidden) {
       logEvent("TAB_SWITCH");
     }
-  });
+  };
 
-  // Detect window minimize / app switch
-  window.addEventListener("blur", () => {
+  const handleBlur = () => {
     logEvent("WINDOW_BLUR");
-  });
+  };
+
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("blur", handleBlur);
+
+  return () => {
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    window.removeEventListener("blur", handleBlur);
+  };
 };

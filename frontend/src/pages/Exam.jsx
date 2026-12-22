@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { API_BASE } from "../config/api";
 import Webcam from "../components/Webcam";
 import { questions } from "../data/questions";
@@ -15,11 +15,13 @@ import {
 
 function Exam() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const passedAttemptId = location.state?.attemptId ?? null;
 
   const [current, setCurrent] = useState(0);
   const [answers, setAnswers] = useState({});
   const [submitted, setSubmitted] = useState(false);
-  const [attemptId, setAttemptId] = useState(null);
+  const [attemptId] = useState(passedAttemptId);
   const [terminated, setTerminated] = useState(false);
   const [warning, setWarning] = useState(null);
 
@@ -29,20 +31,15 @@ function Exam() {
 
   const timerRef = useRef(null);
 
-  // ---------------- START EXAM ----------------
+  // ---------------- REUSE VERIFIED ATTEMPT ----------------
   useEffect(() => {
-    fetch(`${API_BASE}/start-exam`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ exam_id: "ai_exam_1" })
-    })
-      .then(res => res.json())
-      .then(async data => {
-        setAttemptId(data.attempt_id);
-        await enterFullscreen();
-      })
-      .catch(err => console.error(err));
-  }, []);
+    if (!passedAttemptId) {
+      navigate("/face-verify", { replace: true });
+      return;
+    }
+
+    enterFullscreen();
+  }, [passedAttemptId, navigate]);
 
   // ---------------- FULLSCREEN DETECTION ----------------
   useEffect(() => {
@@ -122,8 +119,13 @@ function Exam() {
   // ---------------- TAB + CLIPBOARD MONITOR ----------------
   useEffect(() => {
     if (!submitted && !terminated && attemptId) {
-      startTabMonitoring(logEvent);
-      blockClipboard(logEvent);
+      const cleanupTab = startTabMonitoring(logEvent);
+      const cleanupClipboard = blockClipboard(logEvent);
+
+      return () => {
+        cleanupTab();
+        cleanupClipboard();
+      };
     }
   }, [submitted, terminated, attemptId]);
 

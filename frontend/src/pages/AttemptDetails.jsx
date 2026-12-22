@@ -57,7 +57,7 @@ function AttemptDetails() {
           <div>
             <h2 style={styles.title}>Session Analysis</h2>
             <p style={styles.subtitle}>
-              Reviewing session <strong>#{attempt.id}</strong> for User <strong>{attempt.user_id}</strong>
+              Reviewing session <strong>#{attempt.attempt_id}</strong> for User <strong>{attempt.user_id}</strong>
             </p>
           </div>
           <div style={styles.headerActions}>

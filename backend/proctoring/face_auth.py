@@ -38,10 +38,14 @@ def get_face_embedding(face_img):
 # DISTANCE METRICS
 # -----------------------------------
 def cosine_distance(vec1, vec2):
-    v1 = np.array(vec1)
-    v2 = np.array(vec2)
+    v1 = np.array(vec1, dtype=np.float32)
+    v2 = np.array(vec2, dtype=np.float32)
 
-    return 1 - np.dot(v1, v2) / (norm(v1) * norm(v2))
+    denom = norm(v1) * norm(v2)
+    if denom == 0:
+        return 1.0
+
+    return float(1 - np.dot(v1, v2) / denom)
 
 
 def is_face_match(ref_embedding, curr_embedding):
