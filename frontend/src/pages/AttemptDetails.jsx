@@ -1,124 +1,187 @@
-import { useEffect, useState } from "react";
-import { useParams, useNavigate } from "react-router-dom";
-import { API_BASE } from "../config/api";
-import { authHeaders, clearAuth, getToken } from "../utils/auth";
+import { useCallback, useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import AppHeader from "../components/AppHeader";
+import {
+  AlertTriangleIcon,
+  ArrowLeftIcon,
+  CheckCircleIcon,
+  RefreshIcon,
+} from "../components/Icons";
+import StatusBadge from "../components/StatusBadge";
+import { apiRequest } from "../config/api";
 
-// INSTRUCTIONS:
-// Ensure you have this font imported in your index.html or index.css:
-// @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+function formatTimestamp(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
 
-function AttemptDetails() {
+function formatDateTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function getEventBadgeClass(type) {
+  if (
+    type === "PHONE_DETECTED" ||
+    type === "MULTIPLE_FACES" ||
+    type === "FACE_MISMATCH" ||
+    type === "IDENTITY_MISMATCH_WARNING" ||
+    type === "FULLSCREEN_TERMINATED" ||
+    type.includes("COPY") ||
+    type.includes("PASTE")
+  ) {
+    return "badge--terminated";
+  }
+  if (type === "NO_FACE" || type.includes("FULLSCREEN") || type === "TAB_SWITCH" || type === "WINDOW_BLUR") {
+    return "badge--flagged";
+  }
+  return "badge--neutral";
+}
+
+function getAlertTone(status) {
+  if (status === "TERMINATED") return "alert--error";
+  if (status === "FLAGGED") return "alert--warning";
+  if (status === "ONGOING") return "alert--info";
+  return "alert--success";
+}
+
+export default function AttemptDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
+
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
-
-  const fetchDetails = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/admin/attempt/${id}/details`, {
-        headers: authHeaders(),
-      });
-      if (res.status === 401 || res.status === 403) {
-        clearAuth();
-        navigate("/", { replace: true });
-        return;
-      }
-      if (!res.ok) {
-        setData(null);
-      } else {
-        const json = await res.json();
-        setData(json);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!getToken()) {
-      navigate("/", { replace: true });
-      return;
-    }
-    fetchDetails();
-  }, [id, navigate]);
+    document.title = `Session #${id} Audit | SecureExam`;
+  }, [id]);
 
-  if (loading) return <div style={styles.loading}>Loading attempt data...</div>;
-  if (!data || !data.attempt) return <div style={styles.error}>Attempt not found.</div>;
+  const fetchDetails = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!silent) setRefreshing(true);
+      try {
+        setError("");
+        const json = await apiRequest(`/admin/attempt/${encodeURIComponent(id)}/details`, {
+          onUnauthorized: () => navigate("/", { replace: true }),
+        });
+        setData(json);
+      } catch (err) {
+        if (err.status === 403) {
+          navigate("/", { replace: true });
+          return;
+        }
+        setData(null);
+        setError(err.message || "Unable to load attempt details.");
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [id, navigate]
+  );
+
+  useEffect(() => {
+    fetchDetails({ silent: true });
+  }, [fetchDetails]);
+
+  if (loading) {
+    return (
+      <div className="page-shell">
+        <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
+        <main className="container container--narrow" style={{ textAlign: "center", paddingBlock: "4rem" }}>
+          <span className="spinner" style={{ width: 26, height: 26, color: "var(--primary)", display: "inline-block" }} aria-hidden="true" />
+          <p style={{ color: "var(--text-muted)", marginTop: "0.75rem" }}>Loading session audit...</p>
+        </main>
+      </div>
+    );
+  }
+
+  if (!data || !data.attempt) {
+    return (
+      <div className="page-shell">
+        <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
+        <main className="container container--narrow">
+          <div className="card status-panel" style={{ marginInline: "auto", marginTop: "2rem" }}>
+            <div className="status-icon-circle status-icon-circle--danger">
+              <AlertTriangleIcon size={26} />
+            </div>
+            <h1 style={{ fontSize: "1.25rem", margin: "0 0 0.5rem" }}>Attempt Not Found</h1>
+            <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem", margin: "0 0 1.25rem" }}>
+              {error || `Exam session #${id} could not be found.`}
+            </p>
+            <Link to="/admin" className="btn btn--primary">
+              <ArrowLeftIcon size={16} />
+              <span>Back to Dashboard</span>
+            </Link>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   const { attempt, events } = data;
-  
-  // Calculate running score for the table
+  const eventCounts = attempt.event_counts ? Object.entries(attempt.event_counts) : [];
   let runningScore = 0;
 
   return (
-    <div style={styles.page}>
-      {/* HEADER */}
-      <header style={styles.header}>
-        <div style={styles.brand}>
-          <span style={styles.logoIcon}>🛡️</span>
-          <h1 style={styles.brandTitle}>SecureExam Admin</h1>
-        </div>
-        <div style={styles.profile}>
-          <span style={styles.adminBadge}>Administrator</span>
-          <div style={styles.avatar}>AD</div>
-        </div>
-      </header>
+    <div className="page-shell">
+      <a href="#attempt-main" className="skip-link visually-hidden">
+        Skip to session details
+      </a>
+      <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
 
-      <main style={styles.container}>
-        {/* NAV & TITLE */}
-        <button onClick={() => navigate(-1)} style={styles.backBtn}>
-          ← Back to Dashboard
-        </button>
+      <main id="attempt-main" className="container container--narrow" tabIndex={-1}>
+        <div style={{ marginBottom: "1rem" }}>
+          <Link to="/admin" className="btn btn--ghost btn--sm" style={{ paddingInlineStart: 0 }}>
+            <ArrowLeftIcon size={15} />
+            <span>Back to Proctoring Overview</span>
+          </Link>
+        </div>
 
-        <div style={styles.pageHeader}>
+        <div className="page-title-row">
           <div>
-            <h2 style={styles.title}>Session Analysis</h2>
-            <p style={styles.subtitle}>
-              Reviewing session <strong>#{attempt.attempt_id}</strong> for User <strong>{attempt.user_id}</strong>
+            <h1 className="page-title">Session #{attempt.attempt_id} Audit</h1>
+            <p className="page-subtitle">
+              Candidate <strong>{attempt.user_id}</strong> • Exam <span className="mono">{attempt.exam_id}</span>
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-             <StatusBadge status={attempt.status} />
-             <button onClick={fetchDetails} style={{
-               border: "1px solid #cbd5e1",
-               background: "white",
-               color: "#334155",
-               padding: "8px 14px",
-               borderRadius: 8,
-               fontWeight: 600,
-               cursor: "pointer",
-               fontSize: 13
-             }}>
-               Refresh
-             </button>
+
+          <div className="header-actions">
+            <StatusBadge status={attempt.status} />
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => fetchDetails()}
+              disabled={refreshing}
+            >
+              <RefreshIcon size={15} />
+              <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
+            </button>
           </div>
         </div>
 
-        {/* ================= REASON BANNER ================= */}
-        <div style={{
-          padding: "16px 20px",
-          borderRadius: 12,
-          marginBottom: 24,
-          border: `1px solid ${attempt.status === "TERMINATED" ? "#fecaca" : attempt.status === "FLAGGED" ? "#fde68a" : "#bbf7d0"}`,
-          background: attempt.status === "TERMINATED" ? "#fef2f2" : attempt.status === "FLAGGED" ? "#fffbeb" : "#f0fdf4",
-          color: attempt.status === "TERMINATED" ? "#991b1b" : attempt.status === "FLAGGED" ? "#92400e" : "#166534",
-          fontWeight: 600,
-          fontSize: 14
-        }}>
-          <div>{attempt.flag_reason || "No summary available."}</div>
-          {attempt.event_counts && Object.keys(attempt.event_counts).length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-              {Object.entries(attempt.event_counts).map(([evt, count]) => (
-                <span key={evt} style={{
-                  background: "rgba(255,255,255,0.8)",
-                  border: "1px solid rgba(0,0,0,0.08)",
-                  padding: "4px 10px",
-                  borderRadius: 999,
-                  fontSize: 12,
-                  fontWeight: 600
-                }}>
+        {/* SUMMARY BANNER */}
+        <div className={`alert ${getAlertTone(attempt.status)}`} style={{ marginBottom: "1.5rem", flexDirection: "column" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontWeight: 600 }}>
+            {attempt.status === "COMPLETED" ? <CheckCircleIcon size={18} /> : <AlertTriangleIcon size={18} />}
+            <span>{attempt.flag_reason || "No summary available."}</span>
+          </div>
+
+          {eventCounts.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.5rem" }}>
+              {eventCounts.map(([evt, count]) => (
+                <span key={evt} className="badge badge--neutral mono" style={{ background: "rgba(255,255,255,0.85)" }}>
                   {evt.replace(/_/g, " ")} ×{count}
                 </span>
               ))}
@@ -126,279 +189,119 @@ function AttemptDetails() {
           )}
         </div>
 
-        {/* ================= SUMMARY CARDS ================= */}
-        <div style={styles.statsGrid}>
-          {/* User Card */}
-          <div style={styles.card}>
-            <span style={styles.cardIcon}>👤</span>
-            <div>
-              <p style={styles.cardLabel}>Student ID</p>
-              <h3 style={styles.cardValue}>{attempt.user_id}</h3>
-            </div>
+        {/* METADATA CARDS */}
+        <section className="kpi-grid" aria-label="Session summary metrics">
+          <div className="card kpi-card">
+            <p className="kpi-label">Academic Score</p>
+            <p className="kpi-value mono">
+              {attempt.submission ? `${attempt.submission.score}/${attempt.submission.total_questions}` : "—"}
+            </p>
+            <span className="kpi-meta">
+              {attempt.submission ? `${attempt.submission.percentage}% correct` : "Not submitted"}
+            </span>
           </div>
 
-          {/* Exam Card */}
-          <div style={styles.card}>
-            <span style={styles.cardIcon}>📝</span>
-            <div>
-              <p style={styles.cardLabel}>Exam ID</p>
-              <h3 style={styles.cardValue}>{attempt.exam_id}</h3>
-            </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Integrity Risk</p>
+            <p
+              className="kpi-value mono"
+              style={{
+                color:
+                  attempt.cheating_score >= 15
+                    ? "var(--danger)"
+                    : attempt.cheating_score >= 8
+                    ? "var(--warning)"
+                    : "var(--success)",
+              }}
+            >
+              {attempt.cheating_score} pts
+            </p>
+            <span className="kpi-meta">{attempt.event_count} total event{attempt.event_count === 1 ? "" : "s"}</span>
           </div>
 
-          {/* Time Card */}
-          <div style={styles.card}>
-            <span style={styles.cardIcon}>⏱️</span>
-            <div>
-              <p style={styles.cardLabel}>Started At</p>
-              <h3 style={styles.cardValue}>
-                {new Date(attempt.started_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-              </h3>
-            </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Identity Check</p>
+            <p className="kpi-value" style={{ fontSize: "1.25rem" }}>
+              {attempt.face_registered ? "Verified" : "Not Registered"}
+            </p>
+            <span className="kpi-meta">Reference face embedding</span>
           </div>
 
-          {/* Risk Score Card (Highlighted) */}
-          <div style={{...styles.card, ...getRiskCardStyle(attempt.cheating_score)}}>
-            <span style={styles.cardIcon}>📉</span>
-            <div>
-              <p style={{...styles.cardLabel, color: 'inherit', opacity: 0.8}}>Risk Score</p>
-              <h3 style={{...styles.cardValue, color: 'inherit'}}>{attempt.cheating_score} Points</h3>
-            </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Session Window</p>
+            <p className="kpi-value" style={{ fontSize: "1rem", lineHeight: 1.4 }}>
+              {formatDateTime(attempt.started_at)}
+            </p>
+            <span className="kpi-meta">
+              {attempt.ended_at ? `Ended ${formatDateTime(attempt.ended_at)}` : "Session still open"}
+            </span>
           </div>
-        </div>
+        </section>
 
-        {/* ================= TIMELINE TABLE ================= */}
-        <div style={styles.sectionContainer}>
-          <h3 style={styles.sectionTitle}>Detailed Event Log</h3>
-          
-          <div style={styles.tableCard}>
-            <table style={styles.table}>
+        {/* CHRONOLOGICAL EVENT TIMELINE */}
+        <section aria-labelledby="timeline-heading">
+          <h2 id="timeline-heading" style={{ fontSize: "1.0625rem", margin: "0 0 0.875rem" }}>
+            Chronological Integrity Log
+          </h2>
+
+          <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="timeline-table-caption">
+            <table className="data-table data-table--responsive">
+              <caption id="timeline-table-caption">
+                Recorded proctoring events for session #{attempt.attempt_id}
+              </caption>
               <thead>
                 <tr>
-                  <th style={styles.th}>Timestamp</th>
-                  <th style={styles.th}>Detected Event</th>
-                  <th style={styles.th}>Severity</th>
-                  <th style={{...styles.th, textAlign: 'right'}}>Cumulative Score</th>
+                  <th scope="col">Timestamp</th>
+                  <th scope="col">Event Type</th>
+                  <th scope="col">Weight</th>
+                  <th scope="col" className="cell-right">
+                    Cumulative Risk
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 {events.length > 0 ? (
                   events.map((e, i) => {
                     runningScore += e.weight;
+                    const scoreColor =
+                      runningScore >= 15
+                        ? "var(--danger)"
+                        : runningScore >= 8
+                        ? "var(--warning)"
+                        : "var(--success)";
                     return (
-                      <tr key={i} style={styles.row}>
-                        <td style={styles.td}>
-                           {new Date(e.time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit', second:'2-digit'})}
+                      <tr key={`${e.time}-${i}`}>
+                        <th scope="row" className="mono">
+                          {formatTimestamp(e.time)}
+                        </th>
+                        <td data-label="Event Type">
+                          <span className={`badge ${getEventBadgeClass(e.event_type)}`}>
+                            {e.event_type.replace(/_/g, " ")}
+                          </span>
                         </td>
-                        <td style={styles.td}>
-                          <EventBadge type={e.event_type} />
+                        <td data-label="Weight">
+                          <span className="badge badge--neutral mono">+{e.weight}</span>
                         </td>
-                        <td style={styles.td}>
-                          <span style={styles.weightBadge}>+{e.weight}</span>
-                        </td>
-                        <td style={{...styles.td, textAlign: 'right'}}>
-                          <strong style={{color: getScoreColor(runningScore)}}>{runningScore}</strong>
+                        <td data-label="Cumulative Risk" className="cell-right">
+                          <strong className="mono" style={{ color: scoreColor }}>
+                            {runningScore} pts
+                          </strong>
                         </td>
                       </tr>
                     );
                   })
                 ) : (
                   <tr>
-                    <td colSpan="4" style={styles.emptyState}>
-                      ✅ Clean Session - No suspicious events recorded.
+                    <td colSpan={4} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--success)", fontWeight: 600 }}>
+                      Clean Session — No integrity events recorded.
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
-        </div>
-
+        </section>
       </main>
     </div>
   );
 }
-
-/* ================= COMPONENTS ================= */
-
-const StatusBadge = ({ status }) => {
-  const config = {
-    COMPLETED: { bg: "#dcfce7", color: "#166534", icon: "✅" },
-    ONGOING:   { bg: "#dbeafe", color: "#1e40af", icon: "⚡" },
-    FLAGGED:   { bg: "#fef3c7", color: "#92400e", icon: "⚠️" },
-    TERMINATED:{ bg: "#fee2e2", color: "#991b1b", icon: "🚫" }
-  };
-  const style = config[status] || config.COMPLETED;
-
-  return (
-    <span style={{...styles.badge, background: style.bg, color: style.color}}>
-      <span style={{marginRight: 6}}>{style.icon}</span>
-      {status}
-    </span>
-  );
-};
-
-const EventBadge = ({ type }) => {
-  let style = { bg: "#f1f5f9", color: "#475569", icon: "ℹ️" }; // Default
-
-  if (type === "PHONE_DETECTED") style = { bg: "#fee2e2", color: "#991b1b", icon: "📱" };
-  else if (type === "MULTIPLE_FACES") style = { bg: "#fee2e2", color: "#991b1b", icon: "👥" };
-  else if (type === "FACE_MISMATCH" || type === "IDENTITY_MISMATCH_WARNING") style = { bg: "#fee2e2", color: "#991b1b", icon: "🪪" };
-  else if (type === "NO_FACE") style = { bg: "#fef3c7", color: "#92400e", icon: "🙈" };
-  else if (type.includes("LOOKING") || type.includes("GAZE")) style = { bg: "#fff7ed", color: "#c2410c", icon: "👀" };
-  else if (type.includes("COPY") || type.includes("PASTE")) style = { bg: "#fee2e2", color: "#991b1b", icon: "📋" };
-  else if (type.includes("FULLSCREEN")) style = { bg: "#fef3c7", color: "#92400e", icon: "🖥️" };
-  else if (type === "TAB_SWITCH" || type === "WINDOW_BLUR") style = { bg: "#fffbeb", color: "#b45309", icon: "⚠️" };
-  
-  return (
-    <span style={{...styles.eventBadge, background: style.bg, color: style.color}}>
-      <span style={{marginRight: 6}}>{style.icon}</span>
-      {type.replace(/_/g, " ")}
-    </span>
-  );
-};
-
-/* ================= HELPERS ================= */
-const getRiskCardStyle = (score) => {
-  if (score >= 15) return { background: "#ef4444", color: "white" };
-  if (score >= 8) return { background: "#f59e0b", color: "white" };
-  return { background: "#10b981", color: "white" };
-};
-
-const getScoreColor = (score) => {
-  if (score >= 15) return "#dc2626";
-  if (score >= 8) return "#d97706";
-  return "#059669";
-};
-
-/* ================= STYLES (Inter Font) ================= */
-
-const styles = {
-  page: {
-    minHeight: "100vh",
-    background: "#f8fafc",
-    fontFamily: "'Inter', sans-serif",
-    color: "#1e293b",
-    paddingBottom: 40
-  },
-  
-  /* HEADER */
-  header: {
-    background: "white",
-    height: 70,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    padding: "0 40px",
-    borderBottom: "1px solid #e2e8f0",
-    position: "sticky",
-    top: 0,
-    zIndex: 10
-  },
-  brand: { display: "flex", alignItems: "center", gap: 12 },
-  brandTitle: { fontSize: 18, fontWeight: 700, color: "#0f172a", margin: 0 },
-  logoIcon: { fontSize: 24 },
-  profile: { display: "flex", alignItems: "center", gap: 16 },
-  adminBadge: { fontSize: 12, fontWeight: 600, color: "#64748b", background: "#f1f5f9", padding: "6px 12px", borderRadius: 8, border: "1px solid #e2e8f0" },
-  avatar: { width: 40, height: 40, background: "linear-gradient(135deg, #4f46e5 0%, #6366f1 100%)", borderRadius: "50%", color: "white", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 700, boxShadow: "0 4px 10px rgba(79, 70, 229, 0.2)" },
-
-  /* CONTAINER */
-  container: { maxWidth: 1000, margin: "0 auto", padding: "40px 20px" },
-
-  backBtn: {
-    border: "none",
-    background: "transparent",
-    color: "#64748b",
-    fontWeight: 500,
-    cursor: "pointer",
-    fontSize: 14,
-    marginBottom: 20,
-    display: "flex",
-    alignItems: "center",
-    padding: 0
-  },
-
-  pageHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "flex-end",
-    marginBottom: 30
-  },
-  title: { fontSize: 28, fontWeight: 800, color: "#0f172a", margin: "0 0 8px 0" },
-  subtitle: { fontSize: 14, color: "#64748b", margin: 0 },
-
-  /* STATS GRID */
-  statsGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-    gap: 20,
-    marginBottom: 40
-  },
-  card: {
-    background: "white",
-    padding: 24,
-    borderRadius: 16,
-    boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-    border: "1px solid #e2e8f0",
-    display: "flex",
-    alignItems: "center",
-    gap: 16
-  },
-  cardIcon: { fontSize: 24, background: "rgba(0,0,0,0.04)", width: 48, height: 48, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center" },
-  cardLabel: { fontSize: 12, textTransform: "uppercase", letterSpacing: "0.5px", fontWeight: 600, color: "#64748b", marginBottom: 4 },
-  cardValue: { fontSize: 18, fontWeight: 700, color: "#0f172a", margin: 0 },
-
-  /* TABLE SECTION */
-  sectionContainer: { marginBottom: 40 },
-  sectionTitle: { fontSize: 18, fontWeight: 700, marginBottom: 16, color: "#334155" },
-  
-  tableCard: {
-    background: "white",
-    borderRadius: 16,
-    boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.05)",
-    border: "1px solid #e2e8f0",
-    overflow: "hidden"
-  },
-  table: { width: "100%", borderCollapse: "collapse" },
-  th: {
-    textAlign: "left",
-    padding: "16px 24px",
-    fontSize: 12,
-    fontWeight: 700,
-    color: "#64748b",
-    textTransform: "uppercase",
-    borderBottom: "1px solid #e2e8f0",
-    background: "#f8fafc"
-  },
-  row: { borderBottom: "1px solid #f1f5f9" },
-  td: { padding: "16px 24px", fontSize: 14, color: "#334155" },
-  
-  emptyState: { padding: 40, textAlign: "center", color: "#10b981", fontWeight: 600 },
-
-  /* BADGES */
-  badge: { padding: "6px 12px", borderRadius: 99, fontSize: 13, fontWeight: 700, display: "inline-flex", alignItems: "center" },
-  
-  eventBadge: {
-    padding: "6px 12px",
-    borderRadius: 8,
-    fontSize: 13,
-    fontWeight: 600,
-    display: "inline-flex",
-    alignItems: "center"
-  },
-  
-  weightBadge: {
-    background: "#f1f5f9",
-    color: "#475569",
-    padding: "4px 8px",
-    borderRadius: 6,
-    fontSize: 12,
-    fontWeight: 700,
-    border: "1px solid #e2e8f0"
-  },
-
-  loading: { display: "flex", justifyContent: "center", alignItems: "center", height: "100vh", color: "#64748b", fontSize: 16 },
-  error: { display: "flex", justifyContent: "center", alignItems: "center", height: "100vh", color: "#ef4444", fontSize: 16 }
-};
-
-export default AttemptDetails;

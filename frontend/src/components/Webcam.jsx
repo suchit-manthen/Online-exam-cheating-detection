@@ -1,16 +1,20 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import WebcamLib from "react-webcam";
+import { AlertTriangleIcon } from "./Icons";
 
-function Webcam({ onCapture, warningLevel }) {
+export default function Webcam({ onCapture, warningLevel, intervalMs = 1500, active = true }) {
   const webcamRef = useRef(null);
   const onCaptureRef = useRef(onCapture);
   const inFlightRef = useRef(false);
+  const [cameraError, setCameraError] = useState("");
 
   useEffect(() => {
     onCaptureRef.current = onCapture;
   }, [onCapture]);
 
   useEffect(() => {
+    if (!active || cameraError) return;
+
     const interval = setInterval(async () => {
       if (inFlightRef.current || !webcamRef.current) return;
       const imageSrc = webcamRef.current.getScreenshot();
@@ -22,71 +26,64 @@ function Webcam({ onCapture, warningLevel }) {
       } finally {
         inFlightRef.current = false;
       }
-    }, 500);
+    }, intervalMs);
 
     return () => clearInterval(interval);
-  }, []);
+  }, [active, cameraError, intervalMs]);
 
-  // 🔥 BORDER COLOR LOGIC (FIXED)
   const isCritical =
     warningLevel === "FINAL_WARNING" ||
-    warningLevel === "PHONE_DETECTED";
+    warningLevel === "PHONE_DETECTED" ||
+    warningLevel === "IDENTITY_MISMATCH";
 
-  const borderColor = isCritical
-    ? "#dc2626"
+  const statusText = cameraError
+    ? "Camera unavailable"
+    : isCritical
+    ? "Critical alert"
     : warningLevel
-    ? "#f59e0b"
-    : "#22c55e";
+    ? "Attention required"
+    : "Monitoring active";
+
+  const dotClass = cameraError || isCritical ? "live-dot live-dot--danger" : "live-dot";
 
   return (
-    <div
-      style={{
-        padding: 6,
-        borderRadius: 18,
-        background: "#020617",
-        border: `3px solid ${borderColor}`,
-        transition: "border 0.3s ease",
-        boxShadow: "0 12px 35px rgba(0,0,0,0.35)",
-        animation: isCritical ? "pulse 1.2s infinite" : "none"
-      }}
-    >
-      <div style={styles.videoWrapper}>
-        <WebcamLib
-          ref={webcamRef}
-          audio={false}
-          screenshotFormat="image/jpeg"
-          videoConstraints={{ facingMode: "user" }}
-          style={styles.video}
-        />
+    <section className="card proctor-cam-card" aria-label="Live proctoring camera">
+      <div className="proctor-cam-header">
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span className={dotClass} aria-hidden="true" />
+          Live Proctoring
+        </span>
+        <span className={`badge ${cameraError || isCritical ? "badge--terminated" : warningLevel ? "badge--flagged" : "badge--completed"}`}>
+          {statusText}
+        </span>
       </div>
 
-      {/* 🔥 Pulse animation */}
-      <style>
-        {`
-          @keyframes pulse {
-            0% { box-shadow: 0 0 0 0 rgba(220,38,38,0.7); }
-            70% { box-shadow: 0 0 0 12px rgba(220,38,38,0); }
-            100% { box-shadow: 0 0 0 0 rgba(220,38,38,0); }
-          }
-        `}
-      </style>
-    </div>
+      <div className="proctor-cam-viewport">
+        {cameraError ? (
+          <div style={{ padding: "1rem", textAlign: "center", color: "#f8fafc", fontSize: "0.8125rem" }}>
+            <AlertTriangleIcon size={22} />
+            <p style={{ margin: "0.5rem 0 0", color: "#cbd5e1" }}>{cameraError}</p>
+          </div>
+        ) : (
+          <WebcamLib
+            ref={webcamRef}
+            audio={false}
+            screenshotFormat="image/jpeg"
+            screenshotQuality={0.7}
+            videoConstraints={{ facingMode: "user", width: 480, height: 360 }}
+            onUserMedia={() => setCameraError("")}
+            onUserMediaError={() =>
+              setCameraError("Camera access was denied or disconnected. Enable webcam permissions to continue.")
+            }
+            className="camera-video"
+          />
+        )}
+      </div>
+
+      <div className="proctor-cam-footer">
+        <span>AI Vision Active</span>
+        <span className="mono">{Math.round(intervalMs / 1000 * 10) / 10}s cadence</span>
+      </div>
+    </section>
   );
 }
-
-const styles = {
-  videoWrapper: {
-    width: "100%",
-    aspectRatio: "4 / 3",   // ✅ stable ratio
-    borderRadius: 14,
-    overflow: "hidden",     // ✅ no edge cutting
-    background: "#000"
-  },
-  video: {
-    width: "100%",
-    height: "100%",
-    objectFit: "contain"      // ✅ no stretch
-  }
-};
-
-export default Webcam;

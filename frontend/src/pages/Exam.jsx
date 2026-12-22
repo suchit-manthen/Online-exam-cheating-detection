@@ -1,741 +1,692 @@
-import { useState, useEffect, useRef } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
-import { API_BASE } from "../config/api";
-import { authHeaders, clearAuth, getToken } from "../utils/auth";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import ConfirmDialog from "../components/ConfirmDialog";
+import {
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FlagIcon,
+  LogOutIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+  XCircleIcon,
+} from "../components/Icons";
+import StatusBadge from "../components/StatusBadge";
+import Timer from "../components/Timer";
 import Webcam from "../components/Webcam";
-import { questions } from "../data/questions";
-import { startTabMonitoring } from "../utils/monitor";
+import { apiRequest } from "../config/api";
+import { clearAuth } from "../utils/auth";
 import { blockClipboard } from "../utils/clipboard";
 import {
+  addFullscreenListener,
   enterFullscreen,
   exitFullscreen,
   isFullscreen,
-  addFullscreenListener,
-  removeFullscreenListener
+  removeFullscreenListener,
 } from "../utils/fullscreen";
+import { startTabMonitoring } from "../utils/monitor";
 
-function Exam() {
+const WARNING_MESSAGES = {
+  PHONE_DETECTED: "Mobile phone detected in frame. Remove prohibited devices immediately.",
+  MULTIPLE_FACES: "Multiple faces detected. Only the registered candidate may be in view.",
+  NO_FACE: "No face detected. Remain centered in front of the webcam.",
+  LOOKING_AWAY: "Head turned away from screen. Please keep looking forward.",
+  GAZE_AWAY: "Suspicious eye movement detected. Keep your focus on the assessment.",
+  FINAL_WARNING: "Final integrity warning: further violations will automatically terminate your exam.",
+  WARNING_YELLOW: "Elevated risk score recorded. Continue following all proctoring rules.",
+  WARNING: "Integrity notice: suspicious activity has been recorded.",
+  IDENTITY_MISMATCH: "Face identity mismatch detected. Ensure only the registered candidate is present.",
+};
+
+function getWarningTone(w) {
+  if (w === "PHONE_DETECTED" || w === "FINAL_WARNING" || w === "IDENTITY_MISMATCH") {
+    return "alert--error";
+  }
+  return "alert--warning";
+}
+
+export default function Exam() {
   const navigate = useNavigate();
   const location = useLocation();
-  const passedAttemptId = location.state?.attemptId ?? null;
+
+  const attemptId = location.state?.attemptId ?? null;
+  const examId = location.state?.examId ?? "ai_exam_1";
+
+  const [examMeta, setExamMeta] = useState(location.state?.examMeta ?? null);
+  const [questions, setQuestions] = useState([]);
+  const [loadingExam, setLoadingExam] = useState(true);
+  const [loadError, setLoadError] = useState("");
 
   const [current, setCurrent] = useState(0);
   const [answers, setAnswers] = useState({});
+  const [flaggedQuestions, setFlaggedQuestions] = useState({});
+
   const [submitted, setSubmitted] = useState(false);
-  const [attemptId] = useState(passedAttemptId);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [submissionResult, setSubmissionResult] = useState(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
   const [terminated, setTerminated] = useState(false);
   const [terminationReason, setTerminationReason] = useState("");
   const [warning, setWarning] = useState(null);
 
   const [fullscreenWarning, setFullscreenWarning] = useState(false);
-  const [fullscreenExitCount, setFullscreenExitCount] = useState(0);
   const [countdown, setCountdown] = useState(5);
 
-  const timerRef = useRef(null);
+  const fullscreenTimerRef = useRef(null);
+  const fullscreenExitCountRef = useRef(0);
+  const fullscreenDialogRef = useRef(null);
+  const answersRef = useRef(answers);
+  const closedRef = useRef(false);
 
-  // ---------------- REUSE VERIFIED ATTEMPT ----------------
   useEffect(() => {
-    if (!getToken()) {
-      navigate("/", { replace: true });
-      return;
-    }
-    if (!passedAttemptId) {
+    answersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    closedRef.current = submitted || terminated;
+  }, [submitted, terminated]);
+
+  useEffect(() => {
+    document.title = terminated
+      ? "Exam Terminated | SecureExam"
+      : submitted
+      ? "Exam Submitted | SecureExam"
+      : `${examMeta?.title || "Active Exam"} | SecureExam`;
+  }, [examMeta?.title, submitted, terminated]);
+
+  // Require an active verified attemptId
+  useEffect(() => {
+    if (!attemptId) {
       navigate("/face-verify", { replace: true });
-      return;
     }
+  }, [attemptId, navigate]);
 
-    enterFullscreen();
-  }, [passedAttemptId, navigate]);
+  // Fetch server-side question bank (single source of truth)
+  const loadQuestions = useCallback(async () => {
+    if (!attemptId) return;
+    setLoadingExam(true);
+    setLoadError("");
+    try {
+      const data = await apiRequest(`/exams/${encodeURIComponent(examId)}/questions`, {
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      setQuestions(Array.isArray(data.questions) ? data.questions : []);
+      setExamMeta({
+        exam_id: data.exam_id,
+        title: data.title,
+        description: data.description,
+        duration_seconds: data.duration_seconds || 1800,
+        question_count: data.question_count || (data.questions?.length ?? 0),
+      });
+    } catch (err) {
+      setLoadError(err.message || "Failed to load exam questions from the server.");
+    } finally {
+      setLoadingExam(false);
+    }
+  }, [attemptId, examId, navigate]);
 
-  // ---------------- FULLSCREEN DETECTION ----------------
   useEffect(() => {
-    if (!attemptId || submitted) return;
+    loadQuestions();
+  }, [loadQuestions]);
+
+  // Control native <dialog> for fullscreen warning
+  useEffect(() => {
+    const dialog = fullscreenDialogRef.current;
+    if (!dialog) return;
+    if (fullscreenWarning && !submitted && !terminated) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [fullscreenWarning, submitted, terminated]);
+
+  const clearFullscreenTimer = useCallback(() => {
+    if (fullscreenTimerRef.current) {
+      clearInterval(fullscreenTimerRef.current);
+      fullscreenTimerRef.current = null;
+    }
+  }, []);
+
+  const handleTermination = useCallback(
+    async (reason) => {
+      clearFullscreenTimer();
+      setFullscreenWarning(false);
+      setTerminationReason(reason || "Multiple integrity violations detected.");
+      setTerminated(true);
+      await exitFullscreen();
+    },
+    [clearFullscreenTimer]
+  );
+
+  // Log behavioral frontend events
+  const logEvent = useCallback(
+    async (event) => {
+      if (!attemptId || closedRef.current) return;
+
+      try {
+        const data = await apiRequest("/log-event", {
+          method: "POST",
+          body: { event, attempt_id: attemptId },
+          onUnauthorized: () => navigate("/", { replace: true }),
+        });
+
+        if (data?.warning) setWarning(data.warning);
+        if (data?.status === "TERMINATED") {
+          await handleTermination(data.termination_reason);
+        }
+      } catch (err) {
+        console.error("Failed to log event:", err);
+      }
+    },
+    [attemptId, handleTermination, navigate]
+  );
+
+  // Fullscreen exit detection with clean timer lifecycle
+  useEffect(() => {
+    if (!attemptId || submitted || terminated || loadingExam) return;
 
     const handleFullscreenChange = () => {
       if (!isFullscreen()) {
+        clearFullscreenTimer();
         setFullscreenWarning(true);
         setCountdown(5);
 
-        timerRef.current = setInterval(() => {
-          setCountdown(prev => {
+        fullscreenTimerRef.current = setInterval(() => {
+          setCountdown((prev) => {
             if (prev <= 1) {
-              clearInterval(timerRef.current);
+              clearFullscreenTimer();
+              fullscreenExitCountRef.current += 1;
+              const count = fullscreenExitCountRef.current;
 
-              setFullscreenExitCount(prevCount => {
-                const newCount = prevCount + 1;
-
-                if (newCount === 1) {
-                  logEvent("FULLSCREEN_EXIT_WARNING");
-                } else if (newCount === 2) {
-                  logEvent("FULLSCREEN_EXIT_REPEAT");
-                } else {
-                  logEvent("FULLSCREEN_TERMINATED");
-                  setTerminated(true);
-                }
-
-                return newCount;
-              });
-
+              if (count === 1) {
+                logEvent("FULLSCREEN_EXIT_WARNING");
+              } else if (count === 2) {
+                logEvent("FULLSCREEN_EXIT_REPEAT");
+              } else {
+                logEvent("FULLSCREEN_TERMINATED");
+                handleTermination("Exam terminated due to repeated fullscreen exits.");
+              }
               return 0;
             }
             return prev - 1;
           });
         }, 1000);
-
       } else {
-        clearInterval(timerRef.current);
+        clearFullscreenTimer();
         setFullscreenWarning(false);
       }
     };
 
     addFullscreenListener(handleFullscreenChange);
-
     return () => {
       removeFullscreenListener(handleFullscreenChange);
-      clearInterval(timerRef.current);
+      clearFullscreenTimer();
     };
-  }, [attemptId, submitted]);
+  }, [attemptId, submitted, terminated, loadingExam, clearFullscreenTimer, logEvent, handleTermination]);
 
-  const reEnterFullscreen = async () => {
-    await enterFullscreen();
-    setFullscreenWarning(false);
-  };
-
-  // ---------------- LOG EVENTS ----------------
-  const logEvent = async (event) => {
-    if (!attemptId || submitted || terminated) return;
-
-    try {
-      const res = await fetch(`${API_BASE}/log-event`, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ event, attempt_id: attemptId })
-      });
-
-      if (res.status === 401) {
-        clearAuth();
-        navigate("/", { replace: true });
-        return;
-      }
-
-      const data = await res.json();
-
-      if (data.warning) setWarning(data.warning);
-      if (data.status === "TERMINATED") {
-        setTerminationReason(data.termination_reason || "Multiple integrity violations detected.");
-        setTerminated(true);
-      }
-
-    } catch (err) {
-      console.error("Log failed:", err);
-    }
-  };
-
-  // ---------------- TAB + CLIPBOARD MONITOR ----------------
+  // Tab switching & clipboard lockdown
   useEffect(() => {
-    if (!submitted && !terminated && attemptId) {
-      const cleanupTab = startTabMonitoring(logEvent);
-      const cleanupClipboard = blockClipboard(logEvent);
+    if (!attemptId || submitted || terminated || loadingExam) return;
+    const cleanupTab = startTabMonitoring(logEvent);
+    const cleanupClipboard = blockClipboard(logEvent);
+    return () => {
+      cleanupTab();
+      cleanupClipboard();
+    };
+  }, [attemptId, submitted, terminated, loadingExam, logEvent]);
 
-      return () => {
-        cleanupTab();
-        cleanupClipboard();
-      };
-    }
-  }, [submitted, terminated, attemptId]);
+  // Webcam frame analysis
+  const sendFrameToBackend = useCallback(
+    async (image) => {
+      if (!attemptId || closedRef.current) return;
 
-  // ---------------- WEBCAM MONITOR ----------------
-  const sendFrameToBackend = async (image) => {
-    if (!attemptId || submitted || terminated) return;
+      try {
+        const data = await apiRequest("/analyze-frame", {
+          method: "POST",
+          body: { image, attempt_id: attemptId },
+          onUnauthorized: () => navigate("/", { replace: true }),
+        });
+
+        if (data.status === "TERMINATED") {
+          await handleTermination(data.termination_reason);
+          return;
+        }
+
+        if (data.warning) {
+          setWarning(data.warning);
+        } else if (data.phone_detected) {
+          setWarning("PHONE_DETECTED");
+        } else if (data.active_event === "MULTIPLE_FACES") {
+          setWarning("MULTIPLE_FACES");
+        } else if (data.active_event === "NO_FACE") {
+          setWarning("NO_FACE");
+        } else if (data.active_event === "LOOKING_LEFT" || data.active_event === "LOOKING_RIGHT") {
+          setWarning("LOOKING_AWAY");
+        } else if (data.active_event === "GAZE_LEFT" || data.active_event === "GAZE_RIGHT") {
+          setWarning("GAZE_AWAY");
+        } else {
+          setWarning(null);
+        }
+      } catch (err) {
+        // Ignore transient rate-limit or network blips without disrupting exam flow
+        console.error("Frame analysis error:", err);
+      }
+    },
+    [attemptId, handleTermination, navigate]
+  );
+
+  // Submit exam (manual or timer expiry)
+  const submitExam = useCallback(async () => {
+    if (!attemptId || submitting || closedRef.current) return;
+    setSubmitting(true);
+    setSubmitError("");
+    clearFullscreenTimer();
 
     try {
-      const res = await fetch(`${API_BASE}/analyze-frame`, {
+      const result = await apiRequest("/end-exam", {
         method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ image, attempt_id: attemptId })
+        body: { attempt_id: attemptId, answers: answersRef.current },
+        onUnauthorized: () => navigate("/", { replace: true }),
       });
 
-      if (res.status === 401) {
-        clearAuth();
-        navigate("/", { replace: true });
-        return;
-      }
+      setConfirmOpen(false);
+      setFullscreenWarning(false);
+      await exitFullscreen();
 
-      const data = await res.json();
-
-      if (!res.ok) {
-        console.error("Analyze frame error:", data);
-        return;
-      }
-
-      if (data.status === "TERMINATED") {
-        setTerminationReason(data.termination_reason || "Multiple integrity violations detected.");
+      if (result.status === "TERMINATED") {
+        setTerminationReason(result.reason || "Exam terminated due to integrity breach.");
         setTerminated(true);
-        return;
-      }
-
-      if (data.warning) {
-        setWarning(data.warning);
-      } else if (data.phone_detected) {
-        setWarning("PHONE_DETECTED");
-      } else if (data.active_event === "MULTIPLE_FACES") {
-        setWarning("MULTIPLE_FACES");
-      } else if (data.active_event === "NO_FACE") {
-        setWarning("NO_FACE");
-      } else if (data.active_event === "LOOKING_LEFT" || data.active_event === "LOOKING_RIGHT") {
-        setWarning("LOOKING_AWAY");
-      } else if (data.active_event === "GAZE_LEFT" || data.active_event === "GAZE_RIGHT") {
-        setWarning("GAZE_AWAY");
       } else {
-        setWarning(null);
+        setSubmissionResult(result);
+        setSubmitted(true);
       }
-
-      if (data.identity_mismatch) setWarning("IDENTITY_MISMATCH");
-
     } catch (err) {
-      console.error("Backend error:", err);
+      setSubmitError(err.message || "Failed to submit exam. Please retry.");
+      setConfirmOpen(false);
+    } finally {
+      setSubmitting(false);
     }
+  }, [attemptId, clearFullscreenTimer, navigate, submitting]);
+
+  const handleSignOut = () => {
+    clearAuth();
+    navigate("/", { replace: true });
   };
 
-  // ---------------- SUBMIT ----------------
-  const handleSubmit = async () => {
-    await fetch(`${API_BASE}/end-exam`, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ attempt_id: attemptId, answers })
-    });
-
-    await exitFullscreen();
-    setSubmitted(true);
+  const toggleFlagQuestion = (index) => {
+    setFlaggedQuestions((prev) => ({ ...prev, [index]: !prev[index] }));
   };
 
-  // ... keep all your logic, hooks, and imports above this ...
-
-  // ---------------- TERMINATED ----------------
+  // ---------------- TERMINATED STATE ----------------
   if (terminated) {
-    // ... keep your existing terminated UI or style it similarly ...
     return (
-      <div style={styles.fullPageCenter}>
-        <div style={styles.statusCard}>
-          <div style={styles.iconCircleError}>!</div>
-          <h2 style={styles.statusTitle}>Exam Terminated</h2>
-          <p style={styles.statusText}>
-            {terminationReason || "Fullscreen violation or integrity breach detected."}
+      <main className="center-screen">
+        <section className="card status-panel" aria-labelledby="terminated-title">
+          <div className="status-icon-circle status-icon-circle--danger">
+            <XCircleIcon size={30} />
+          </div>
+          <h1 id="terminated-title" style={{ fontSize: "1.5rem", margin: "0 0 0.5rem" }}>
+            Exam Terminated
+          </h1>
+          <p style={{ color: "var(--text-secondary)", fontSize: "0.9375rem", margin: "0 0 1.5rem" }}>
+            {terminationReason || "Integrity threshold exceeded during the proctored session."}
           </p>
-          <button style={styles.dangerBtn} onClick={() => navigate("/")}>Return Home</button>
-        </div>
-      </div>
-    );
-  }
-
-  // ---------------- SUBMITTED ----------------
-  if (submitted) {
-    return (
-      <div style={styles.fullPageCenter}>
-        <div style={styles.statusCard}>
-          <div style={styles.iconCircleSuccess}>✓</div>
-          <h2 style={styles.statusTitle}>Submission Successful</h2>
-          <p style={styles.statusText}>Your exam has been uploaded securely.</p>
-          <button style={styles.submitBtn} onClick={() => navigate("/")}>Return Home</button>
-        </div>
-      </div>
-    );
-  }
-
-  // ---------------- MAIN EXAM UI ----------------
-  return (
-    <div style={styles.page}>
-
-      {/* Fullscreen Warning Overlay */}
-      {fullscreenWarning && (
-        <div style={styles.fullscreenOverlay}>
-          <div style={styles.fullscreenModal}>
-            <div style={styles.iconCircleError}>!</div>
-            <h3 style={styles.statusTitle}>Fullscreen Required</h3>
-            <p style={styles.statusText}>Return within {countdown} seconds</p>
-            <button style={styles.primaryBtn} onClick={reEnterFullscreen}>
-              Re-enter Fullscreen
+          <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center", flexWrap: "wrap" }}>
+            <button type="button" className="btn btn--danger" onClick={handleSignOut}>
+              <LogOutIcon size={16} />
+              <span>Sign Out</span>
             </button>
           </div>
-        </div>
-      )}
+        </section>
+      </main>
+    );
+  }
 
-      {/* Header */}
-      <header style={styles.header}>
-        <div style={styles.logoArea}>
-          <span style={styles.logoIcon}>🛡️</span>
-          <span style={styles.logoText}>SecureExam</span>
+  // ---------------- SUBMITTED STATE ----------------
+  if (submitted) {
+    const graded = submissionResult?.exam_result;
+    return (
+      <main className="center-screen">
+        <section className="card status-panel" aria-labelledby="submitted-title">
+          <div className="status-icon-circle status-icon-circle--success">
+            <CheckCircleIcon size={30} />
+          </div>
+          <h1 id="submitted-title" style={{ fontSize: "1.5rem", margin: "0 0 0.5rem" }}>
+            Exam Submitted
+          </h1>
+          <p style={{ color: "var(--text-secondary)", fontSize: "0.9375rem", margin: "0 0 0.5rem" }}>
+            Your responses for <strong>{examMeta?.title || "the assessment"}</strong> have been recorded and graded.
+          </p>
+
+          <div className="result-summary-grid">
+            <div className="result-stat-box">
+              <div className="kpi-label">Score</div>
+              <div className="mono" style={{ fontSize: "1.25rem", fontWeight: 700, marginTop: 4 }}>
+                {graded ? `${graded.correct} / ${graded.total} (${graded.percentage}%)` : "Recorded"}
+              </div>
+            </div>
+            <div className="result-stat-box">
+              <div className="kpi-label">Session Status</div>
+              <div style={{ marginTop: 6 }}>
+                <StatusBadge status={submissionResult?.status || "COMPLETED"} />
+              </div>
+            </div>
+          </div>
+
+          {submissionResult?.reason && (
+            <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0 0 1.5rem" }}>
+              {submissionResult.reason}
+            </p>
+          )}
+
+          <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center", flexWrap: "wrap" }}>
+            <button type="button" className="btn btn--secondary" onClick={() => navigate("/face-verify", { replace: true })}>
+              Start New Attempt
+            </button>
+            <button type="button" className="btn btn--primary" onClick={handleSignOut}>
+              <LogOutIcon size={16} />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  // ---------------- LOADING / ERROR STATE ----------------
+  if (loadingExam || loadError || questions.length === 0) {
+    return (
+      <main className="center-screen">
+        <section className="card status-panel">
+          {loadingExam ? (
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.875rem" }}>
+              <span className="spinner" style={{ width: 28, height: 28, color: "var(--primary)" }} aria-hidden="true" />
+              <p style={{ margin: 0, color: "var(--text-secondary)", fontWeight: 500 }}>
+                Loading assessment questions...
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="status-icon-circle status-icon-circle--danger">
+                <AlertTriangleIcon size={28} />
+              </div>
+              <h1 style={{ fontSize: "1.25rem", margin: "0 0 0.5rem" }}>Unable to Load Assessment</h1>
+              <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem", margin: "0 0 1.25rem" }}>
+                {loadError || "No questions were returned for this exam."}
+              </p>
+              <button type="button" className="btn btn--primary" onClick={loadQuestions}>
+                <RefreshIcon size={16} />
+                <span>Retry</span>
+              </button>
+            </>
+          )}
+        </section>
+      </main>
+    );
+  }
+
+  const activeQuestion = questions[current];
+  const answeredCount = Object.keys(answers).length;
+  const unansweredCount = Math.max(0, questions.length - answeredCount);
+  const progressPct = Math.round((answeredCount / questions.length) * 100);
+
+  return (
+    <div className="page-shell">
+      {/* Native Dialog: Fullscreen Enforcement */}
+      <dialog
+        ref={fullscreenDialogRef}
+        className="modal-dialog"
+        aria-labelledby="fs-title"
+        onCancel={(e) => e.preventDefault()}
+      >
+        <div className="modal-body" style={{ textAlign: "center" }}>
+          <div className="status-icon-circle status-icon-circle--danger" style={{ width: 52, height: 52 }}>
+            <AlertTriangleIcon size={24} />
+          </div>
+          <h1 id="fs-title" className="modal-title">
+            Fullscreen Mode Required
+          </h1>
+          <p className="modal-desc">
+            Return to fullscreen within <strong className="mono">{countdown}s</strong> to avoid an integrity penalty.
+          </p>
         </div>
-        <div style={styles.timerBadge}>
-           <span>⏱️ Time Remaining: 45:00</span> {/* Placeholder for timer */}
+        <div className="modal-actions" style={{ justifyContent: "center" }}>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={async () => {
+              await enterFullscreen();
+              setFullscreenWarning(false);
+            }}
+            autoFocus
+          >
+            Re-enter Fullscreen
+          </button>
         </div>
-        <button style={styles.finishBtn} onClick={handleSubmit}>Finish Exam</button>
+      </dialog>
+
+      {/* Native Dialog: Confirm Submission */}
+      <ConfirmDialog
+        open={confirmOpen}
+        title="Submit your exam?"
+        description={
+          unansweredCount > 0
+            ? `You have answered ${answeredCount} of ${questions.length} questions (${unansweredCount} unanswered). Once submitted, you cannot change your answers.`
+            : `All ${questions.length} questions are answered. Once submitted, your responses will be graded immediately.`
+        }
+        confirmLabel="Submit Exam"
+        cancelLabel="Continue Exam"
+        confirmVariant="success"
+        busy={submitting}
+        onConfirm={submitExam}
+        onCancel={() => setConfirmOpen(false)}
+      />
+
+      {/* Sticky Exam Header */}
+      <header className="exam-header">
+        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+          <span className="brand-mark">
+            <ShieldCheckIcon size={18} />
+          </span>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: "0.95rem", lineHeight: 1.2 }}>
+              {examMeta?.title || "SecureExam Assessment"}
+            </div>
+            <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+              Session <span className="mono">#{attemptId}</span> • {answeredCount}/{questions.length} answered
+            </div>
+          </div>
+        </div>
+
+        <div className="header-actions">
+          <Timer
+            key={examMeta?.duration_seconds || 1800}
+            durationSeconds={examMeta?.duration_seconds || 1800}
+            paused={submitted || terminated || submitting}
+            onExpire={submitExam}
+          />
+          <button
+            type="button"
+            className="btn btn--danger-outline btn--sm"
+            onClick={() => setConfirmOpen(true)}
+            disabled={submitting}
+          >
+            Finish Exam
+          </button>
+        </div>
       </header>
 
-      {/* Warning Banner */}
-      {warning && (
-        <div style={{...styles.warningBanner, ...getWarningStyle(warning)}}>
-          {getWarningMessage(warning)}
-        </div>
-      )}
+      <main className="container">
+        {warning && (
+          <div className={`alert ${getWarningTone(warning)} exam-banner`} role="alert">
+            <AlertTriangleIcon size={18} />
+            <div>
+              <strong>Proctoring Alert: </strong>
+              <span>{WARNING_MESSAGES[warning] || "Integrity warning recorded."}</span>
+            </div>
+          </div>
+        )}
 
-      {/* Main Layout Grid */}
-      <div style={styles.mainContainer}>
-        <div style={styles.contentGrid}>
-          
-          {/* Left Column: Questions */}
-          <div style={styles.leftColumn}>
-            <div style={styles.scrollableContent}>
-              
-              <div style={styles.questionCard}>
-                <div style={styles.questionHeader}>
-                  <span style={styles.qLabel}>Question {current + 1}</span>
-                  <span style={styles.qTotal}>of {questions.length}</span>
-                </div>
-                
-                <h3 style={styles.questionText}>{questions[current].question}</h3>
-                
-                <br />
+        {submitError && (
+          <div className="alert alert--error exam-banner" role="alert">
+            <AlertTriangleIcon size={18} />
+            <span>{submitError}</span>
+          </div>
+        )}
 
-                {/* Options */}
-                <div style={styles.optionsList}>
-                  {questions[current].options.map((opt, idx) => {
-                    const isSelected = answers[current] === idx;
-                    return (
-                      <div 
-                        key={idx} 
-                        style={{
-                          ...styles.optionCard, 
-                          ...(isSelected ? styles.optionSelected : {})
-                        }}
-                        onClick={() => setAnswers({ ...answers, [current]: idx })}
-                      >
-                        <div style={{
-                          ...styles.optionKey,
-                          ...(isSelected ? styles.optionKeySelected : {})
-                        }}>
-                          {String.fromCharCode(65 + idx)}
-                        </div>
-                        <span style={styles.optionText}>{opt}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Navigation */}
-              <div style={styles.navBar}>
-                <button 
-                  style={current === 0 ? {...styles.navBtn, ...styles.navBtnDisabled} : styles.navBtn}
-                  onClick={() => setCurrent(c => Math.max(0, c - 1))}
-                  disabled={current === 0}
-                >
-                  Previous
-                </button>
-
-                {current < questions.length - 1 ? (
-                  <button style={styles.primaryBtn} onClick={() => setCurrent(c => c + 1)}>
-                    Next Question
-                  </button>
-                ) : (
-                  <button style={styles.submitBtn} onClick={handleSubmit}>
-                    Submit Exam
-                  </button>
+        <div className="exam-workspace">
+          {/* LEFT: QUESTION WORKSPACE */}
+          <section className="card question-card" aria-label={`Question ${current + 1} of ${questions.length}`}>
+            <div className="question-meta">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.625rem" }}>
+                <span className="badge badge--ongoing mono">
+                  Question {current + 1} / {questions.length}
+                </span>
+                {answers[current] !== undefined && (
+                  <span className="badge badge--completed">Answered</span>
                 )}
               </div>
+
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                aria-pressed={Boolean(flaggedQuestions[current])}
+                onClick={() => toggleFlagQuestion(current)}
+                style={flaggedQuestions[current] ? { color: "var(--warning)", background: "var(--warning-bg)" } : undefined}
+              >
+                <FlagIcon size={14} />
+                <span>{flaggedQuestions[current] ? "Flagged for review" : "Flag for review"}</span>
+              </button>
             </div>
-          </div>
 
-          {/* Right Column: Sidebar / Palette */}
-          <div style={styles.sidebar}>
-            <div style={styles.paletteCard}>
-              <div style={styles.sidebarTitle}>Question Palette</div>
-              <div style={styles.paletteGrid}>
+            <fieldset className="options-fieldset">
+              <legend className="question-prompt">{activeQuestion.question}</legend>
+
+              {activeQuestion.options.map((opt, idx) => {
+                const isSelected = answers[current] === idx;
+                const inputId = `q-${current}-opt-${idx}`;
+                return (
+                  <label
+                    key={idx}
+                    htmlFor={inputId}
+                    className={`option-label ${isSelected ? "option-label--selected" : ""}`}
+                  >
+                    <input
+                      id={inputId}
+                      type="radio"
+                      name={`question-${current}`}
+                      value={idx}
+                      checked={isSelected}
+                      onChange={() => setAnswers((prev) => ({ ...prev, [current]: idx }))}
+                      className="visually-hidden"
+                    />
+                    <span className="option-key" aria-hidden="true">
+                      {String.fromCharCode(65 + idx)}
+                    </span>
+                    <span style={{ fontSize: "0.9375rem", color: "var(--text-primary)" }}>{opt}</span>
+                  </label>
+                );
+              })}
+            </fieldset>
+
+            <div className="question-footer">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={() => setCurrent((c) => Math.max(0, c - 1))}
+                disabled={current === 0}
+              >
+                <ChevronLeftIcon size={16} />
+                <span>Previous</span>
+              </button>
+
+              {current < questions.length - 1 ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setCurrent((c) => Math.min(questions.length - 1, c + 1))}
+                >
+                  <span>Next Question</span>
+                  <ChevronRightIcon size={16} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn--success"
+                  onClick={() => setConfirmOpen(true)}
+                  disabled={submitting}
+                >
+                  {submitting ? "Submitting..." : "Submit Exam"}
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* RIGHT: DOCKED PALETTE + LIVE PROCTORING CAMERA */}
+          <aside className="exam-sidebar" aria-label="Exam navigation and proctoring">
+            <section className="card" style={{ padding: "1.25rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+                <h2 style={{ fontSize: "0.875rem", fontWeight: 700, margin: 0 }}>Question Navigator</h2>
+                <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                  {progressPct}%
+                </span>
+              </div>
+
+              <div className="progress-track" style={{ marginBottom: "1rem" }}>
+                <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+              </div>
+
+              <div className="palette-grid">
                 {questions.map((_, idx) => {
-                   const isAnswered = answers[idx] !== undefined;
-                   const isCurrent = current === idx;
-                   let dotStyle = styles.paletteDot;
-                   if (isCurrent) dotStyle = {...dotStyle, ...styles.paletteDotActive};
-                   else if (isAnswered) dotStyle = {...dotStyle, ...styles.paletteDotAnswered};
-
-                   return (
-                     <div 
-                        key={idx} 
-                        style={dotStyle}
-                        onClick={() => setCurrent(idx)}
-                     >
-                       {idx + 1}
-                     </div>
-                   );
+                  const isCurrent = current === idx;
+                  const isAnswered = answers[idx] !== undefined;
+                  const isFlagged = Boolean(flaggedQuestions[idx]);
+                  const btnClass = isCurrent
+                    ? "palette-btn palette-btn--current"
+                    : isAnswered
+                    ? "palette-btn palette-btn--answered"
+                    : "palette-btn";
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      className={btnClass}
+                      aria-label={`Question ${idx + 1}${isAnswered ? ", answered" : ""}${isFlagged ? ", flagged" : ""}`}
+                      aria-current={isCurrent ? "step" : undefined}
+                      onClick={() => setCurrent(idx)}
+                    >
+                      {idx + 1}
+                      {isFlagged && <span className="palette-flag-dot" aria-hidden="true" />}
+                    </button>
+                  );
                 })}
               </div>
-              
-              <div style={styles.legend}>
-                <div style={styles.legendItem}>
-                  <div style={{...styles.dotMini, background: "#4f46e5"}}></div> Current
-                </div>
-                <div style={styles.legendItem}>
-                  <div style={{...styles.dotMini, background: "#10b981"}}></div> Answered
-                </div>
+
+              <div style={{ display: "flex", gap: "0.875rem", marginTop: "1rem", fontSize: "0.75rem", color: "var(--text-muted)", flexWrap: "wrap" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--primary)" }} /> Current
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--success)" }} /> Answered
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#d97706" }} /> Flagged
+                </span>
               </div>
-            </div>
-          </div>
+            </section>
 
+            <Webcam
+              onCapture={sendFrameToBackend}
+              warningLevel={warning}
+              intervalMs={1500}
+              active={!submitted && !terminated}
+            />
+          </aside>
         </div>
-      </div>
-
-      {/* Webcam Widget Wrapper */}
-      <div style={styles.webcamWidget}>
-         <div style={styles.webcamHeader}>
-            <div style={styles.webcamTitle}>
-               <div style={styles.pulsingDot}></div> Live Monitoring
-            </div>
-         </div>
-         <div style={styles.webcamFrame}>
-            {/* Pass generic styles if your Webcam component accepts style props, 
-                otherwise this div wrapper handles the positioning */}
-            <Webcam onCapture={sendFrameToBackend} warningLevel={warning} />
-         </div>
-         <div style={styles.webcamStatus}>
-            Status: {warning ? "Suspicious" : "Secure"}
-         </div>
-      </div>
-
+      </main>
     </div>
   );
 }
-
-const getWarningStyle = (w) => {
-  if (w === "PHONE_DETECTED" || w === "FINAL_WARNING") return styles.warningCritical;
-  if (w === "WARNING_YELLOW") return styles.warningHigh;
-  return styles.warningMedium;
-};
-
-const getWarningMessage = (w) => {
-  if (w === "PHONE_DETECTED") return "Cell phone detected.";
-  if (w === "MULTIPLE_FACES") return "Multiple faces detected in frame.";
-  if (w === "NO_FACE") return "No face detected. Please stay in front of the camera.";
-  if (w === "LOOKING_AWAY") return "Please keep looking at the screen.";
-  if (w === "GAZE_AWAY") return "Suspicious eye movement detected.";
-  if (w === "FULLSCREEN_EXIT") return "You exited fullscreen. Return immediately or exam will terminate.";
-  if (w === "FINAL_WARNING") return "Final warning.";
-  if (w === "WARNING_YELLOW") return "Suspicious behavior detected.";
-  if (w === "WARNING") return "Warning: suspicious activity recorded.";
-  if (w === "IDENTITY_MISMATCH") return "Identity mismatch detected.";
-  return "Warning issued.";
-};
-
-/* ---------------- MODERN STYLES (Fixed Scroll) ---------------- */
-
-const styles = {
-  page: {
-    height: "100vh", // Lock height to viewport
-    width: "100vw",  // Lock width to viewport
-    background: "#f8fafc",
-    fontFamily: "'Inter', sans-serif",
-    color: "#1e293b",
-    display: "flex",
-    flexDirection: "column",
-    overflow: "hidden" // NO SCROLL ON BODY
-  },
-  
-  /* HEADER */
-  header: {
-    background: "white",
-    borderBottom: "1px solid #e2e8f0",
-    padding: "0 32px",
-    height: "70px",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    flexShrink: 0, // Prevent header from shrinking
-    zIndex: 50,
-  },
-  logoArea: { display: "flex", alignItems: "center", gap: 10 },
-  logoIcon: { fontSize: 24 },
-  logoText: { fontWeight: 700, fontSize: 18, color: "#4f46e5", letterSpacing: "-0.5px" },
-  
-  timerBadge: {
-    background: "#f1f5f9",
-    padding: "8px 16px",
-    borderRadius: 99,
-    fontSize: 14,
-    fontWeight: 600,
-    color: "#334155",
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-    border: "1px solid #e2e8f0"
-  },
-  finishBtn: {
-    background: "transparent",
-    border: "2px solid #ef4444",
-    color: "#ef4444",
-    padding: "8px 20px",
-    borderRadius: 8,
-    fontWeight: 600,
-    cursor: "pointer",
-    transition: "all 0.2s"
-  },
-
-  /* WARNING BANNER */
-  warningBanner: {
-    position: "absolute",
-    top: 80,
-    left: "50%",
-    transform: "translateX(-50%)",
-    padding: "12px 24px",
-    borderRadius: 12,
-    textAlign: "center",
-    fontWeight: 600,
-    fontSize: 15,
-    boxShadow: "0 10px 30px rgba(0,0,0,0.1)",
-    zIndex: 100,
-    animation: "slideDown 0.3s ease-out"
-  },
-  warningCritical: { background: "#fef2f2", color: "#b91c1c", border: "1px solid #fecaca" },
-  warningHigh: { background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a" },
-  warningMedium: { background: "#fff7ed", color: "#c2410c", border: "1px solid #ffedd5" },
-
-  /* MAIN LAYOUT (The Fix) */
-  mainContainer: {
-    flex: 1, // Take remaining height
-    display: "flex",
-    justifyContent: "center",
-    padding: "20px",
-    overflow: "hidden" // Internal scrolling only
-  },
-  
-  contentGrid: {
-    width: "100%",
-    maxWidth: "1200px",
-    display: "grid",
-    gridTemplateColumns: "1fr 320px", // Main Content vs Sidebar
-    gap: "24px",
-    height: "100%", // Fill container
-  },
-
-  /* LEFT COLUMN (Questions) */
-  leftColumn: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "20px",
-    height: "100%",
-    overflow: "hidden"
-  },
-
-  scrollableContent: {
-    flex: 1, // Fill available space
-    overflowY: "auto", // SCROLL HERE if content is long
-    paddingRight: "8px", // Space for scrollbar
-    display: "flex",
-    flexDirection: "column",
-    gap: "20px"
-  },
-
-  /* QUESTION CARD */
-  questionCard: {
-    background: "white",
-    padding: "40px",
-    borderRadius: "16px",
-    boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-    border: "1px solid #e2e8f0"
-  },
-  questionHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: "20px",
-    borderBottom: "1px solid #f1f5f9",
-    paddingBottom: "16px"
-  },
-  qLabel: { color: "#4f46e5", fontWeight: 700, fontSize: 14, textTransform: "uppercase", letterSpacing: "1px" },
-  qTotal: { color: "#94a3b8", fontSize: 13, fontWeight: 500 },
-  questionText: { fontSize: "22px", lineHeight: 1.5, fontWeight: 600, color: "#1e293b", margin: 0 },
-
-  /* OPTIONS */
-  optionsList: { display: "flex", flexDirection: "column", gap: "12px" },
-  optionCard: {
-    display: "flex",
-    alignItems: "center",
-    padding: "16px 20px",
-    borderRadius: "12px",
-    border: "2px solid #e2e8f0",
-    background: "white",
-    cursor: "pointer",
-    transition: "all 0.2s ease"
-  },
-  optionSelected: {
-    borderColor: "#4f46e5",
-    background: "#eef2ff",
-    boxShadow: "0 0 0 4px rgba(79, 70, 229, 0.1)"
-  },
-  optionKey: {
-    width: "32px",
-    height: "32px",
-    borderRadius: "8px",
-    background: "#f1f5f9",
-    color: "#64748b",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    fontWeight: 600,
-    marginRight: "16px",
-    fontSize: "14px"
-  },
-  optionKeySelected: {
-    background: "#4f46e5",
-    color: "white"
-  },
-  optionText: { fontSize: "16px", fontWeight: 500, color: "#334155" },
-
-  /* NAV BAR */
-  navBar: {
-    display: "flex",
-    justifyContent: "space-between",
-    paddingTop: "10px",
-    flexShrink: 0
-  },
-  navBtn: {
-    padding: "12px 24px",
-    borderRadius: "10px",
-    border: "1px solid #e2e8f0",
-    background: "white",
-    color: "#64748b",
-    fontWeight: 600,
-    cursor: "pointer"
-  },
-  navBtnDisabled: { opacity: 0.5, cursor: "not-allowed" },
-  primaryBtn: {
-    padding: "12px 28px",
-    borderRadius: "10px",
-    border: "none",
-    background: "linear-gradient(135deg, #4f46e5 0%, #6366f1 100%)",
-    color: "white",
-    fontWeight: 600,
-    cursor: "pointer",
-    boxShadow: "0 4px 12px rgba(79, 70, 229, 0.2)"
-  },
-  submitBtn: {
-    padding: "12px 28px",
-    borderRadius: "10px",
-    border: "none",
-    background: "#10b981",
-    color: "white",
-    fontWeight: 600,
-    cursor: "pointer",
-    boxShadow: "0 4px 12px rgba(16, 185, 129, 0.2)"
-  },
-
-  /* SIDEBAR PALETTE */
-  sidebar: { 
-    display: "flex", 
-    flexDirection: "column",
-    height: "fit-content" // Or "100%" if you want it to stretch
-  },
-  paletteCard: {
-    background: "white",
-    padding: "24px",
-    borderRadius: "16px",
-    boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
-    border: "1px solid #f1f5f9"
-  },
-  sidebarTitle: { fontSize: "15px", fontWeight: 700, marginBottom: "16px", color: "#1e293b" },
-  paletteGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(5, 1fr)",
-    gap: "10px",
-    marginBottom: "24px"
-  },
-  paletteDot: {
-    aspectRatio: "1",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: "10px",
-    background: "#f8fafc",
-    border: "1px solid #e2e8f0",
-    color: "#64748b",
-    fontWeight: 600,
-    fontSize: "13px",
-    cursor: "pointer",
-    transition: "all 0.2s"
-  },
-  paletteDotActive: { background: "#4f46e5", color: "white", borderColor: "#4f46e5" },
-  paletteDotAnswered: { background: "#10b981", color: "white", borderColor: "#10b981" },
-
-  legend: { display: "flex", gap: "12px", fontSize: "12px", color: "#64748b", flexWrap: "wrap" },
-  legendItem: { display: "flex", alignItems: "center", gap: "6px" },
-  dotMini: { width: "8px", height: "8px", borderRadius: "50%" },
-
-  /* WEBCAM WIDGET */
-  webcamWidget: {
-    position: "fixed",
-    bottom: "30px",
-    right: "30px",
-    width: "260px",
-    background: "white",
-    borderRadius: "16px",
-    overflow: "hidden",
-    boxShadow: "0 20px 50px -12px rgba(0, 0, 0, 0.25)",
-    border: "1px solid #e2e8f0",
-    zIndex: 100
-  },
-  webcamHeader: {
-    padding: "10px 16px",
-    background: "#f8fafc",
-    borderBottom: "1px solid #e2e8f0"
-  },
-  webcamTitle: { fontSize: "12px", fontWeight: 700, color: "#475569", display: "flex", alignItems: "center", gap: "8px" },
-  pulsingDot: { width: "8px", height: "8px", background: "#10b981", borderRadius: "50%", boxShadow: "0 0 0 2px rgba(16, 185, 129, 0.2)" },
-  webcamFrame: { background: "black", height: "160px" },
-  webcamStatus: { padding: "8px", textAlign: "center", fontSize: "11px", color: "#94a3b8", background: "white", borderTop: "1px solid #e2e8f0" },
-
-  /* FULL PAGE STATUS STATES */
-  fullPageCenter: {
-    height: "100vh",
-    width: "100vw",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    background: "#f8fafc",
-    fontFamily: "'Inter', sans-serif"
-  },
-  statusCard: {
-    background: "white",
-    padding: "60px",
-    borderRadius: "24px",
-    textAlign: "center",
-    boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1)",
-    maxWidth: "500px",
-    border: "1px solid #e2e8f0"
-  },
-  fullscreenOverlay: {
-    position: "fixed",
-    top: 0,
-    left: 0,
-    width: "100vw",
-    height: "100vh",
-    background: "rgba(0,0,0,0.6)",
-    display: "flex",
-    justifyContent: "center",
-    alignItems: "center",
-    zIndex: 9999
-  },
-  
-  fullscreenModal: {
-    background: "white",
-    padding: "40px",
-    borderRadius: "16px",
-    textAlign: "center",
-    width: "400px",
-    boxShadow: "0 20px 50px rgba(0,0,0,0.3)"
-  },
-  iconCircleError: { width: "80px", height: "80px", background: "#fee2e2", color: "#ef4444", fontSize: "40px", display: "flex", alignItems: "center", justifyContent: "center", borderRadius: "50%", margin: "0 auto 24px" },
-  iconCircleSuccess: { width: "80px", height: "80px", background: "#dcfce7", color: "#16a34a", fontSize: "40px", display: "flex", alignItems: "center", justifyContent: "center", borderRadius: "50%", margin: "0 auto 24px" },
-  statusTitle: { fontSize: "24px", fontWeight: 800, color: "#0f172a", marginBottom: "12px" },
-  statusText: { fontSize: "16px", color: "#64748b", lineHeight: 1.6, marginBottom: "32px" },
-  dangerBtn: { padding: "12px 30px", borderRadius: "12px", border: "none", background: "#ef4444", color: "white", fontWeight: 600, cursor: "pointer" }
-};
-
-export default Exam;
