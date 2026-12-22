@@ -8,6 +8,7 @@ from db.attempts import (
     list_attempt_events,
     list_attempts,
 )
+from routes import api_error
 from services.auth_service import require_auth, require_role
 
 logger = logging.getLogger(__name__)
@@ -44,5 +45,5 @@ def admin_attempt_events(attempt_id):
 def admin_attempt_details(attempt_id):
     details = get_attempt_details(attempt_id)
     if details is None:
-        return jsonify({"error": {"code": "NOT_FOUND", "message": "Attempt not found"}}), 404
+        return api_error(404, "NOT_FOUND", "Attempt not found")
     return jsonify(details)

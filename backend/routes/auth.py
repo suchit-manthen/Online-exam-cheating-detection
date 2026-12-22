@@ -2,6 +2,7 @@ from flask import Blueprint, g, jsonify, request
 from psycopg2 import errors as pg_errors
 
 from db.users import create_user, get_user_by_email
+from routes import api_error
 from schemas import parse_login, parse_register
 from services.auth_service import (
     create_access_token,
@@ -20,22 +21,12 @@ def register():
     payload = parse_register(request.get_json(silent=True))
 
     if get_user_by_email(payload.email):
-        return jsonify({
-            "error": {
-                "code": "CONFLICT",
-                "message": "An account with this email already exists",
-            }
-        }), 409
+        return api_error(409, "CONFLICT", "An account with this email already exists")
 
     try:
         user = create_user(payload.email, hash_password(payload.password), role="student")
     except pg_errors.UniqueViolation:
-        return jsonify({
-            "error": {
-                "code": "CONFLICT",
-                "message": "An account with this email already exists",
-            }
-        }), 409
+        return api_error(409, "CONFLICT", "An account with this email already exists")
 
     token = create_access_token(user["id"], user["email"], user["role"])
     return jsonify({
@@ -51,12 +42,7 @@ def login():
     user = get_user_by_email(payload.email)
 
     if not user or not verify_password(payload.password, user["password_hash"]):
-        return jsonify({
-            "error": {
-                "code": "UNAUTHORIZED",
-                "message": "Invalid email or password",
-            }
-        }), 401
+        return api_error(401, "UNAUTHORIZED", "Invalid email or password")
 
     token = create_access_token(user["id"], user["email"], user["role"])
     return jsonify({

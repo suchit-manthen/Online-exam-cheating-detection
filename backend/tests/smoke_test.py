@@ -1,8 +1,9 @@
 """
-Comprehensive smoke, auth/security, StateStore, and concurrency tests
+Comprehensive unit, auth/security, StateStore, and live PostgreSQL integration tests
 for the Online Exam Proctoring backend.
+
 Run from repo root:
-    backend\\venv\\Scripts\\python.exe backend\\tests\\smoke_test.py
+    python backend/tests/smoke_test.py
 """
 import base64
 import concurrent.futures
@@ -24,6 +25,7 @@ from app import create_app
 from db.connection import db_cursor
 from services import proctoring_service as ps
 from services.auth_service import AuthError, create_access_token, decode_access_token
+from services.exam_service import get_exam_questions, grade_exam_answers
 from services.rate_limiter import limiter
 from services.scoring_service import (
     check_termination_reason,
@@ -41,7 +43,7 @@ def _make_dummy_jpeg_data_uri(width=640, height=480):
     return "data:image/jpeg;base64," + base64.b64encode(buf).decode("ascii")
 
 
-class ScoringServiceTests(unittest.TestCase):
+class ScoringAndExamServiceTests(unittest.TestCase):
     def test_warning_thresholds(self):
         self.assertIsNone(compute_warning_level(0))
         self.assertIsNone(compute_warning_level(4))
@@ -70,10 +72,25 @@ class ScoringServiceTests(unittest.TestCase):
         self.assertEqual(status_ok, "COMPLETED")
         self.assertIn("Clean session", summarize_attempt_reason("COMPLETED", 0, {}))
 
+    def test_exam_grading_defensive(self):
+        questions = get_exam_questions("ai_exam_1", include_answers=True)
+        perfect_answers = {str(i): q["correct_index"] for i, q in enumerate(questions)}
+        res = grade_exam_answers("ai_exam_1", perfect_answers)
+        self.assertEqual(res["correct"], len(questions))
+        self.assertEqual(res["total"], len(questions))
+        self.assertEqual(res["percentage"], 100.0)
+
+        # Invalid/non-numeric/out-of-bounds answers should not raise
+        bad_res = grade_exam_answers("ai_exam_1", {"0": "invalid", "1": 999, "2": True, "3": None})
+        self.assertEqual(bad_res["correct"], 0)
+        self.assertEqual(bad_res["answered"], 0)
+
 
 class StateStoreAndAuthTests(unittest.TestCase):
     def test_jwt_roundtrip_and_expiry(self):
-        token = create_access_token(1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=1)
+        token = create_access_token(
+            1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=1
+        )
         claims = decode_access_token(token, secret_key="super-secret-test-key")
         self.assertEqual(claims["email"], "alice@example.com")
         self.assertEqual(claims["role"], "student")
@@ -81,7 +98,9 @@ class StateStoreAndAuthTests(unittest.TestCase):
         with self.assertRaises(AuthError):
             decode_access_token(token, secret_key="wrong-key")
 
-        expired = create_access_token(1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=-1)
+        expired = create_access_token(
+            1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=-1
+        )
         with self.assertRaises(AuthError):
             decode_access_token(expired, secret_key="super-secret-test-key")
 
@@ -215,12 +234,20 @@ class LiveApiSmokeTests(unittest.TestCase):
         assert a_resp.status_code == 200, f"Admin login failed: {a_resp.get_json()}"
         cls.admin_headers = {"Authorization": f"Bearer {a_resp.get_json()['token']}"}
 
-    def test_health_and_ready(self):
+    def test_health_ready_and_security_headers(self):
+        root = self.client.get("/")
+        self.assertEqual(root.status_code, 200)
+        self.assertEqual(root.get_json()["status"], "ok")
+
         h = self.client.get("/health")
         self.assertEqual(h.status_code, 200)
-        self.assertEqual(h.get_json()["status"], "ok")
-        self.assertIn("state_store", h.get_json())
+        body = h.get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertIn("state_store", body)
+        self.assertIn("capabilities", body)
         self.assertTrue(h.headers.get("X-Request-ID"))
+        self.assertEqual(h.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(h.headers.get("X-Frame-Options"), "DENY")
 
         r = self.client.get("/ready")
         self.assertEqual(r.status_code, 200)
@@ -235,6 +262,12 @@ class LiveApiSmokeTests(unittest.TestCase):
         # Student cannot access admin endpoints (403)
         self.assertEqual(self.client.get("/admin/attempts", headers=self.student_headers).status_code, 403)
 
+        # Auth /me returns current user
+        me = self.client.get("/auth/me", headers=self.student_headers)
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.get_json()["user"]["email"], "student@example.com")
+        self.assertEqual(me.headers.get("Cache-Control"), "no-store")
+
         # Disallowed event type rejected (400)
         bad_evt = self.client.post(
             "/log-event",
@@ -243,11 +276,14 @@ class LiveApiSmokeTests(unittest.TestCase):
         )
         self.assertEqual(bad_evt.status_code, 400)
 
-        # Server-side questions hide correct_index
+        # Server-side questions hide correct_index and include metadata
         q_resp = self.client.get("/exams/ai_exam_1/questions", headers=self.student_headers)
         self.assertEqual(q_resp.status_code, 200)
-        questions = q_resp.get_json()["questions"]
-        self.assertGreater(len(questions), 0)
+        q_body = q_resp.get_json()
+        self.assertIn("title", q_body)
+        self.assertIn("duration_seconds", q_body)
+        questions = q_body["questions"]
+        self.assertEqual(len(questions), 10)
         self.assertNotIn("correct_index", questions[0])
 
     def test_validation_and_404_errors(self):
@@ -265,6 +301,16 @@ class LiveApiSmokeTests(unittest.TestCase):
         self.assertEqual(r_start.get_json()["student_id"], "student@example.com")
 
         try:
+            # Standardized error structure on blank image face capture
+            rc = self.client.post(
+                "/capture-face",
+                json={"attempt_id": aid, "frame": self.data_uri},
+                headers=self.student_headers,
+            )
+            self.assertEqual(rc.status_code, 400)
+            self.assertIsInstance(rc.get_json()["error"], dict)
+            self.assertEqual(rc.get_json()["error"]["code"], "NO_FACE_DETECTED")
+
             t0 = time.perf_counter()
             rf = self.client.post("/analyze-frame", json={"attempt_id": aid, "image": self.data_uri}, headers=self.student_headers)
             elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -285,30 +331,54 @@ class LiveApiSmokeTests(unittest.TestCase):
             self.assertEqual(rl.status_code, 200)
             self.assertGreater(rl.get_json()["cheating_score"], 0)
 
+            # Submit with all 10 correct answers -> server-side grading
+            correct_answers = {
+                str(i): q["correct_index"]
+                for i, q in enumerate(get_exam_questions("ai_exam_1", include_answers=True))
+            }
+            re_end = self.client.post(
+                "/end-exam",
+                json={"attempt_id": aid, "answers": correct_answers},
+                headers=self.student_headers,
+            )
+            self.assertEqual(re_end.status_code, 200)
+            body = re_end.get_json()
+            self.assertIn(body["status"], ("COMPLETED", "FLAGGED", "TERMINATED"))
+            self.assertEqual(body["exam_result"]["correct"], 10)
+            self.assertEqual(body["exam_result"]["percentage"], 100.0)
+
+            # Closed attempt rejects new face capture (409) and short-circuits analyze-frame
+            rc_closed = self.client.post(
+                "/capture-face",
+                json={"attempt_id": aid, "frame": self.data_uri},
+                headers=self.student_headers,
+            )
+            self.assertEqual(rc_closed.status_code, 409)
+
+            rf_closed = self.client.post(
+                "/analyze-frame",
+                json={"attempt_id": aid, "image": self.data_uri},
+                headers=self.student_headers,
+            )
+            self.assertEqual(rf_closed.status_code, 200)
+            self.assertEqual(rf_closed.get_json()["status"], body["status"])
+
+            # Admin views include submission score + events
             ra = self.client.get(f"/admin/attempt/{aid}/details", headers=self.admin_headers)
             self.assertEqual(ra.status_code, 200)
             details = ra.get_json()
             self.assertEqual(details["attempt"]["event_counts"].get("NO_FACE"), 1)
             self.assertEqual(details["attempt"]["event_counts"].get("TAB_SWITCH"), 1)
             self.assertIn("flag_reason", details["attempt"])
+            self.assertEqual(details["attempt"]["submission"]["score"], 10)
+            self.assertEqual(details["attempt"]["submission"]["total_questions"], 10)
 
             rlst = self.client.get("/admin/attempts", headers=self.admin_headers)
             self.assertEqual(rlst.status_code, 200)
             row = next(a for a in rlst.get_json() if a["id"] == aid)
             self.assertIn("flag_reason", row)
             self.assertEqual(row["event_count"], 2)
-
-            # Submit with answers -> server-side grading
-            re_end = self.client.post(
-                "/end-exam",
-                json={"attempt_id": aid, "answers": {"0": 0, "1": 1, "2": 0, "3": 1}},
-                headers=self.student_headers,
-            )
-            self.assertEqual(re_end.status_code, 200)
-            body = re_end.get_json()
-            self.assertIn(body["status"], ("COMPLETED", "FLAGGED", "TERMINATED"))
-            self.assertEqual(body["exam_result"]["correct"], 4)
-            self.assertEqual(body["exam_result"]["percentage"], 100.0)
+            self.assertEqual(row["submission"]["score"], 10)
         finally:
             ps.clear_attempt_state(aid)
             with db_cursor(commit=True) as cur:

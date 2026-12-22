@@ -19,7 +19,7 @@ def create_attempt(user_id, exam_id):
             VALUES (%s, %s, 'ONGOING', NOW())
             RETURNING id
             """,
-            (user_id, exam_id)
+            (user_id, exam_id),
         )
         return cur.fetchone()[0]
 
@@ -31,16 +31,26 @@ def attempt_exists(attempt_id):
 
 
 def get_attempt_owner(attempt_id):
-    """Return (user_id, exam_id) for ownership checks, or None if not found."""
+    """Return attempt ownership & lifecycle context, or None if not found."""
     with db_cursor() as cur:
         cur.execute(
-            "SELECT user_id, exam_id FROM exam_attempts WHERE id = %s",
+            """
+            SELECT user_id, exam_id, status, cheating_score, face_embedding IS NOT NULL
+            FROM exam_attempts
+            WHERE id = %s
+            """,
             (attempt_id,),
         )
         row = cur.fetchone()
         if not row:
             return None
-        return {"user_id": row[0], "exam_id": row[1]}
+        return {
+            "user_id": row[0],
+            "exam_id": row[1],
+            "status": row[2],
+            "cheating_score": row[3],
+            "face_registered": bool(row[4]),
+        }
 
 
 def save_submission(attempt_id, answers, score, total_questions):
@@ -67,7 +77,7 @@ def _fetch_event_counts(cur, attempt_id):
         WHERE attempt_id = %s
         GROUP BY event_type
         """,
-        (attempt_id,)
+        (attempt_id,),
     )
     return {row[0]: int(row[1]) for row in cur.fetchall()}
 
@@ -82,7 +92,7 @@ def end_attempt(attempt_id, threshold=None):
             WHERE id = %s
             FOR UPDATE
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
         row = cur.fetchone()
         if not row:
@@ -93,6 +103,9 @@ def end_attempt(attempt_id, threshold=None):
 
         if current_status == "TERMINATED":
             status = "TERMINATED"
+            reason = summarize_attempt_reason(status, score, event_counts, threshold=limit)
+        elif current_status in ("COMPLETED", "FLAGGED"):
+            status = current_status
             reason = summarize_attempt_reason(status, score, event_counts, threshold=limit)
         else:
             status, _ = compute_final_status(score, event_counts, threshold=limit)
@@ -105,7 +118,7 @@ def end_attempt(attempt_id, threshold=None):
                     last_heartbeat_at = NOW()
                 WHERE id = %s
                 """,
-                (status, attempt_id)
+                (status, attempt_id),
             )
         return {"status": status, "score": score, "reason": reason}
 
@@ -118,7 +131,7 @@ def touch_heartbeat(attempt_id):
             SET last_heartbeat_at = NOW()
             WHERE id = %s AND status = 'ONGOING'
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
 
 
@@ -131,7 +144,7 @@ def save_face_embedding(attempt_id, embedding):
             SET face_embedding = %s
             WHERE id = %s
             """,
-            (embedding_json, attempt_id)
+            (embedding_json, attempt_id),
         )
         return cur.rowcount > 0
 
@@ -140,7 +153,7 @@ def is_face_registered(attempt_id):
     with db_cursor() as cur:
         cur.execute(
             "SELECT face_embedding FROM exam_attempts WHERE id = %s",
-            (attempt_id,)
+            (attempt_id,),
         )
         row = cur.fetchone()
         return row is not None and row[0] is not None
@@ -150,7 +163,7 @@ def get_face_embedding(attempt_id):
     with db_cursor() as cur:
         cur.execute(
             "SELECT face_embedding FROM exam_attempts WHERE id = %s",
-            (attempt_id,)
+            (attempt_id,),
         )
         row = cur.fetchone()
         if row and row[0]:
@@ -168,7 +181,7 @@ def evaluate_attempt(attempt_id, threshold=None):
             WHERE id = %s
             FOR UPDATE
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
         row = cur.fetchone()
         if not row:
@@ -190,13 +203,14 @@ def evaluate_attempt(attempt_id, threshold=None):
                     last_heartbeat_at = NOW()
                 WHERE id = %s
                 """,
-                (admin_status, attempt_id)
+                (admin_status, attempt_id),
             )
 
         return {
             "status": admin_status,
             "warning": compute_warning_level(score, limit),
             "termination_reason": term_reason,
+            "cheating_score": score,
         }
 
 
@@ -212,7 +226,7 @@ def auto_flag_abandoned_attempts(timeout_minutes=None):
               AND ended_at IS NULL
               AND last_heartbeat_at < NOW() - make_interval(mins => %s)
             """,
-            (minutes,)
+            (minutes,),
         )
         return cur.rowcount
 
@@ -228,7 +242,7 @@ def terminate_attempt(attempt_id):
                 last_heartbeat_at = %s
             WHERE id = %s
             """,
-            (now, now, attempt_id)
+            (now, now, attempt_id),
         )
 
 
@@ -236,9 +250,21 @@ def list_attempts():
     with db_cursor() as cur:
         cur.execute(
             """
-            SELECT id, user_id, exam_id, cheating_score, status, started_at, ended_at
-            FROM exam_attempts
-            ORDER BY started_at DESC
+            SELECT
+                ea.id,
+                ea.user_id,
+                ea.exam_id,
+                ea.cheating_score,
+                ea.status,
+                ea.started_at,
+                ea.ended_at,
+                ea.face_embedding IS NOT NULL AS face_registered,
+                s.score AS exam_score,
+                s.total_questions,
+                s.submitted_at
+            FROM exam_attempts ea
+            LEFT JOIN submissions s ON s.attempt_id = ea.id
+            ORDER BY ea.started_at DESC
             """
         )
         rows = cur.fetchall()
@@ -256,17 +282,39 @@ def list_attempts():
 
         results = []
         for r in rows:
-            attempt_id, user_id, exam_id, score, status, started_at, ended_at = r
+            (
+                attempt_id,
+                user_id,
+                exam_id,
+                score,
+                status,
+                started_at,
+                ended_at,
+                face_registered,
+                exam_score,
+                total_questions,
+                submitted_at,
+            ) = r
             event_counts = counts_by_attempt.get(attempt_id, {})
             total_events = sum(event_counts.values())
+            submission = None
+            if exam_score is not None and total_questions is not None:
+                submission = {
+                    "score": exam_score,
+                    "total_questions": total_questions,
+                    "percentage": round((exam_score / total_questions) * 100, 1) if total_questions else 0.0,
+                    "submitted_at": submitted_at.isoformat() if submitted_at else None,
+                }
             results.append({
                 "id": attempt_id,
                 "user_id": user_id,
                 "exam_id": exam_id,
                 "cheating_score": score,
                 "status": status,
-                "started_at": str(started_at),
-                "ended_at": str(ended_at) if ended_at else None,
+                "started_at": started_at.isoformat() if started_at else None,
+                "ended_at": ended_at.isoformat() if ended_at else None,
+                "face_registered": bool(face_registered),
+                "submission": submission,
                 "event_count": total_events,
                 "event_counts": event_counts,
                 "flag_reason": summarize_attempt_reason(status, score, event_counts),
@@ -283,11 +331,11 @@ def list_attempt_events(attempt_id):
             WHERE attempt_id = %s
             ORDER BY created_at
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
         rows = cur.fetchall()
         return [
-            {"event_type": r[0], "time": str(r[1])}
+            {"event_type": r[0], "time": r[1].isoformat() if r[1] else None}
             for r in rows
         ]
 
@@ -296,11 +344,22 @@ def get_attempt_details(attempt_id):
     with db_cursor() as cur:
         cur.execute(
             """
-            SELECT user_id, exam_id, cheating_score, status, started_at, ended_at
-            FROM exam_attempts
-            WHERE id = %s
+            SELECT
+                ea.user_id,
+                ea.exam_id,
+                ea.cheating_score,
+                ea.status,
+                ea.started_at,
+                ea.ended_at,
+                ea.face_embedding IS NOT NULL AS face_registered,
+                s.score AS exam_score,
+                s.total_questions,
+                s.submitted_at
+            FROM exam_attempts ea
+            LEFT JOIN submissions s ON s.attempt_id = ea.id
+            WHERE ea.id = %s
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
         attempt = cur.fetchone()
         if not attempt:
@@ -313,7 +372,7 @@ def get_attempt_details(attempt_id):
             WHERE attempt_id = %s
             ORDER BY created_at
             """,
-            (attempt_id,)
+            (attempt_id,),
         )
         events = cur.fetchall()
 
@@ -324,6 +383,15 @@ def get_attempt_details(attempt_id):
 
         score = attempt[2]
         status = attempt[3]
+        submission = None
+        if attempt[7] is not None and attempt[8] is not None:
+            total_q = attempt[8]
+            submission = {
+                "score": attempt[7],
+                "total_questions": total_q,
+                "percentage": round((attempt[7] / total_q) * 100, 1) if total_q else 0.0,
+                "submitted_at": attempt[9].isoformat() if attempt[9] else None,
+            }
 
         return {
             "attempt": {
@@ -332,8 +400,10 @@ def get_attempt_details(attempt_id):
                 "exam_id": attempt[1],
                 "cheating_score": score,
                 "status": status,
-                "started_at": str(attempt[4]),
-                "ended_at": str(attempt[5]) if attempt[5] else None,
+                "started_at": attempt[4].isoformat() if attempt[4] else None,
+                "ended_at": attempt[5].isoformat() if attempt[5] else None,
+                "face_registered": bool(attempt[6]),
+                "submission": submission,
                 "event_count": len(events),
                 "event_counts": event_counts,
                 "flag_reason": summarize_attempt_reason(status, score, event_counts),
@@ -342,7 +412,7 @@ def get_attempt_details(attempt_id):
                 {
                     "event_type": e[0],
                     "weight": e[1],
-                    "time": str(e[2]),
+                    "time": e[2].isoformat() if e[2] else None,
                 }
                 for e in events
             ],

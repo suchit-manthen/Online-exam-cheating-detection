@@ -9,12 +9,13 @@ from db.attempts import (
     touch_heartbeat,
 )
 from db.events import log_event_and_evaluate
-from proctoring.face import analyze_face
+from proctoring.face import analyze_face, get_face_detector_status
 from proctoring.face_auth import (
     cosine_distance,
     get_face_embedding as extract_embedding,
+    get_identity_status,
 )
-from proctoring.phone import detect_phone
+from proctoring.phone import detect_phone, get_phone_detector_status
 from services.state_store import InMemoryStateStore
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,14 @@ def clear_attempt_state(attempt_id):
 
 def get_store_stats():
     return state_store.stats()
+
+
+def get_ml_capabilities():
+    return {
+        "face_analysis": get_face_detector_status(),
+        "phone_detection": get_phone_detector_status(),
+        "face_identity": get_identity_status(),
+    }
 
 
 def _merge_eval(response, eval_result):
