@@ -1,0 +1,120 @@
+import base64
+import binascii
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+
+class ValidationError(ValueError):
+    """Raised when an incoming API request payload is invalid."""
+
+
+def _require_dict(data):
+    if not isinstance(data, dict):
+        raise ValidationError("Request body must be a JSON object")
+    return data
+
+
+def _parse_int(value, field_name):
+    if isinstance(value, bool) or value is None:
+        raise ValidationError(f"{field_name} must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field_name} must be an integer") from exc
+
+
+def _parse_non_empty_str(value, field_name, max_length=128):
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if len(cleaned) > max_length:
+        raise ValidationError(f"{field_name} exceeds maximum length of {max_length}")
+    return cleaned
+
+
+def decode_base64_image(data):
+    """Decode a base64 image string (with or without data URI prefix) to a BGR ndarray."""
+    if not isinstance(data, str) or not data.strip():
+        raise ValidationError("image must be a non-empty base64 string")
+    try:
+        encoded = data.split(",", 1)[1] if "," in data else data
+        image_bytes = base64.b64decode(encoded, validate=True)
+        np_arr = np.frombuffer(image_bytes, np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    except (ValueError, binascii.Error, IndexError, cv2.error) as exc:
+        raise ValidationError("Invalid base64 image") from exc
+
+    if frame is None:
+        raise ValidationError("Failed to decode image")
+    return frame
+
+
+@dataclass(frozen=True)
+class StartExamRequest:
+    exam_id: str = "ai_exam_1"
+
+
+@dataclass(frozen=True)
+class EndExamRequest:
+    attempt_id: int
+
+
+@dataclass(frozen=True)
+class LogEventRequest:
+    attempt_id: int
+    event: str
+
+
+@dataclass(frozen=True)
+class CaptureFaceRequest:
+    attempt_id: int
+    frame: str
+
+
+@dataclass(frozen=True)
+class AnalyzeFrameRequest:
+    attempt_id: int
+    image: str
+
+
+def parse_start_exam(data):
+    payload = _require_dict(data if data is not None else {})
+    exam_id = payload.get("exam_id", "ai_exam_1")
+    return StartExamRequest(exam_id=_parse_non_empty_str(exam_id, "exam_id", max_length=64))
+
+
+def parse_end_exam(data):
+    payload = _require_dict(data)
+    return EndExamRequest(attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"))
+
+
+def parse_log_event(data):
+    payload = _require_dict(data)
+    return LogEventRequest(
+        attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
+        event=_parse_non_empty_str(payload.get("event"), "event", max_length=64),
+    )
+
+
+def parse_capture_face(data):
+    payload = _require_dict(data)
+    frame = payload.get("frame") or payload.get("image")
+    if not isinstance(frame, str) or not frame.strip():
+        raise ValidationError("frame is required and must be a base64 string")
+    return CaptureFaceRequest(
+        attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
+        frame=frame,
+    )
+
+
+def parse_analyze_frame(data):
+    payload = _require_dict(data)
+    image = payload.get("image")
+    if not isinstance(image, str) or not image.strip():
+        raise ValidationError("image is required and must be a base64 string")
+    return AnalyzeFrameRequest(
+        attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
+        image=image,
+    )

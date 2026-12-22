@@ -1,35 +1,25 @@
-from flask import Blueprint, request, jsonify
-from db.events import log_event
-from db.attempts import evaluate_attempt
+from flask import Blueprint, jsonify, request
+
+from db.events import log_event_and_evaluate
+from schemas import parse_log_event
+from services.proctoring_service import clear_attempt_state
 
 frontend_bp = Blueprint("frontend_events", __name__)
 
-# -------------------------------
-# FRONTEND EVENTS
-# -------------------------------
+
 @frontend_bp.route("/log-event", methods=["POST"])
 def log_frontend_event():
-    """
-    Handles browser-based cheating events
-    Examples:
-    - TAB_SWITCH
-    - WINDOW_BLUR
-    - COPY_PASTE
-    - DEVTOOLS_OPEN
-    - PAGE_EXIT
-    """
+    payload = parse_log_event(request.get_json(silent=True))
+    result = log_event_and_evaluate(payload.event, payload.attempt_id)
 
-    data = request.json or {}
-    event_type = data.get("event")
-    attempt_id = data.get("attempt_id")
+    if not result["found"]:
+        return jsonify({"error": {"code": "NOT_FOUND", "message": "Attempt not found"}}), 404
 
-    if not event_type or not attempt_id:
-        return jsonify({"error": "Invalid data"}), 400
+    if result["status"] == "TERMINATED":
+        clear_attempt_state(payload.attempt_id)
 
-    # Log the event
-    log_event(event_type, attempt_id)
-
-    # Re-evaluate attempt after logging
-    result = evaluate_attempt(attempt_id)
-
-    return jsonify(result)
+    return jsonify({
+        "status": result["status"],
+        "warning": result["warning"],
+        "cheating_score": result["cheating_score"],
+    })

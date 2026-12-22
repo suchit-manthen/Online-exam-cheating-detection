@@ -1,7 +1,10 @@
 # Python
 backend/__pycache__/
+**/__pycache__/
 *.pyc
+venv/
+.venv/
+backend/venv/
 
 # Environment variables
 backend/.env
-backend/config.py

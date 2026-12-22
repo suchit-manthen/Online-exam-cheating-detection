@@ -1,66 +1,33 @@
-from flask import Blueprint, request, jsonify 
-import uuid 
-import psycopg2
-from config import DATABASE_URL
+import uuid
+
+from flask import Blueprint, jsonify, request
+
+from db.attempts import create_attempt, end_attempt
+from schemas import parse_end_exam, parse_start_exam
+from services.proctoring_service import clear_attempt_state
 
 exam_bp = Blueprint("exam", __name__)
 
-def get_db(): 
-    conn = psycopg2.connect(DATABASE_URL)
-    return conn, conn.cursor()
 
-
-# -----------------------------------
-# Start Exam
-# -----------------------------------
 @exam_bp.route("/start-exam", methods=["POST"])
 def start_exam():
-    data = request.json or {}
-    exam_id = data.get("exam_id", "ai_exam_1")
+    payload = parse_start_exam(request.get_json(silent=True))
     student_id = f"student_{uuid.uuid4().hex[:6]}"
-
-    conn, cur = get_db()
-    cur.execute("""
-        INSERT INTO exam_attempts (user_id, exam_id, status)
-        VALUES (%s, %s, 'ONGOING')
-        RETURNING id
-    """, (student_id, exam_id))
-
-    attempt_id = cur.fetchone()[0]
-    conn.commit()
-    cur.close()
-    conn.close()
+    attempt_id = create_attempt(student_id, payload.exam_id)
 
     return jsonify({
         "attempt_id": attempt_id,
-        "student_id": student_id
-    })
+        "student_id": student_id,
+    }), 201
 
 
-# -----------------------------------
-# END EXAM
-# -----------------------------------
 @exam_bp.route("/end-exam", methods=["POST"])
 def end_exam():
-    attempt_id = request.json["attempt_id"]
+    payload = parse_end_exam(request.get_json(silent=True))
+    result = end_attempt(payload.attempt_id)
 
-    conn, cur = get_db()
-    cur.execute(
-        "SELECT cheating_score FROM exam_attempts WHERE id=%s",
-        (attempt_id,)
-    )
-    score = cur.fetchone()[0]
+    if result is None:
+        return jsonify({"error": {"code": "NOT_FOUND", "message": "Attempt not found"}}), 404
 
-    status = "TERMINATED" if score >= 15 else "COMPLETED"
-
-    cur.execute("""
-        UPDATE exam_attempts
-        SET status=%s, ended_at=NOW()
-        WHERE id=%s
-    """, (status, attempt_id))
-
-    conn.commit()
-    cur.close()
-    conn.close()
-
-    return jsonify({"status": status, "score": score})
+    clear_attempt_state(payload.attempt_id)
+    return jsonify(result)
