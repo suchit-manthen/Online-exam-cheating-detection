@@ -298,6 +298,12 @@ class LiveApiSmokeTests(unittest.TestCase):
             self.assertIn("flag_reason", row)
             self.assertEqual(row["event_count"], 2)
 
+            # Admin CSV export works and includes attempt row
+            rcsv = self.client.get("/admin/attempts/export", headers=self.admin_headers)
+            self.assertEqual(rcsv.status_code, 200)
+            self.assertIn("text/csv", rcsv.content_type)
+            self.assertIn("attempt_id,user_id,exam_id", rcsv.get_data(as_text=True))
+
             # Submit with answers -> server-side grading
             re_end = self.client.post(
                 "/end-exam",

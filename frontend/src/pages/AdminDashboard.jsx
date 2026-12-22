@@ -63,6 +63,30 @@ function AdminDashboard() {
   const flagged = attempts.filter(a => a.status === "FLAGGED").length;
   const terminated = attempts.filter(a => a.status === "TERMINATED").length;
 
+  const handleExportCsv = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/attempts/export`, {
+        headers: authHeaders(),
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearAuth();
+        navigate("/", { replace: true });
+        return;
+      }
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "exam_attempts.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("CSV export error:", err);
+      setError("Failed to export CSV report.");
+    }
+  };
+
   const handleLogout = () => {
     clearAuth();
     navigate("/");
@@ -167,6 +191,9 @@ function AdminDashboard() {
             </div>
             <button onClick={fetchAttempts} style={styles.viewBtn}>
               Refresh
+            </button>
+            <button onClick={handleExportCsv} style={styles.viewBtn}>
+              Export CSV
             </button>
           </div>
         </div>

@@ -1,6 +1,8 @@
+import csv
+import io
 import logging
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, Response, jsonify
 
 from db.attempts import (
     auto_flag_abandoned_attempts,
@@ -20,6 +22,44 @@ admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
 @require_role("admin")
 def admin_attempts():
     return jsonify(list_attempts())
+
+
+@admin_bp.route("/attempts/export", methods=["GET"])
+@require_auth
+@require_role("admin")
+def export_attempts_csv():
+    attempts = list_attempts()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "attempt_id",
+        "user_id",
+        "exam_id",
+        "status",
+        "cheating_score",
+        "event_count",
+        "flag_reason",
+        "started_at",
+        "ended_at",
+    ])
+    for a in attempts:
+        writer.writerow([
+            a["id"],
+            a["user_id"],
+            a["exam_id"],
+            a["status"],
+            a["cheating_score"],
+            a["event_count"],
+            a["flag_reason"],
+            a["started_at"],
+            a["ended_at"] or "",
+        ])
+
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=exam_attempts.csv"},
+    )
 
 
 @admin_bp.route("/attempts/flag-abandoned", methods=["POST"])

@@ -1,10 +1,30 @@
 # Python
-backend/__pycache__/
+__pycache__/
 **/__pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 venv/
 .venv/
 backend/venv/
 
-# Environment variables
+# Environment variables & secrets
+.env
 backend/.env
+frontend/.env
+*.env.local
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Archives & large model weights
+*.zip
+*.tar.gz
+*.pt
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db

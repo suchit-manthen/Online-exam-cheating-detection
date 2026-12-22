@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { API_BASE } from "../config/api";
 import { authHeaders, clearAuth, getToken } from "../utils/auth";
 import Webcam from "../components/Webcam";
+import Timer from "../components/Timer";
 import { questions } from "../data/questions";
 import { startTabMonitoring } from "../utils/monitor";
 import { blockClipboard } from "../utils/clipboard";
@@ -267,7 +268,7 @@ function Exam() {
           <span style={styles.logoText}>SecureExam</span>
         </div>
         <div style={styles.timerBadge}>
-           <span>⏱️ Time Remaining: 45:00</span> {/* Placeholder for timer */}
+          <Timer duration={45 * 60} onExpire={handleSubmit} />
         </div>
         <button style={styles.finishBtn} onClick={handleSubmit}>Finish Exam</button>
       </header>
