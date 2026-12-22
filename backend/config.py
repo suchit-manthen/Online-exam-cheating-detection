@@ -29,7 +29,7 @@ class Config:
     CORS_ORIGINS = _parse_origins(os.environ.get("CORS_ORIGINS"))
 
     DB_POOL_MIN = int(os.environ.get("DB_POOL_MIN", "1"))
-    DB_POOL_MAX = int(os.environ.get("DB_POOL_MAX", "10"))
+    DB_POOL_MAX = int(os.environ.get("DB_POOL_MAX", "20"))
 
     TERMINATION_SCORE_THRESHOLD = int(os.environ.get("TERMINATION_SCORE_THRESHOLD", "15"))
     ABANDONED_TIMEOUT_MINUTES = int(os.environ.get("ABANDONED_TIMEOUT_MINUTES", "5"))

@@ -4,6 +4,7 @@ from db.attempts import attempt_exists, save_face_embedding
 from proctoring.face import extract_face
 from proctoring.face_auth import get_face_embedding
 from schemas import decode_base64_image, parse_capture_face
+from services.proctoring_service import cache_face_embedding
 
 bp = Blueprint("face_auth", __name__)
 
@@ -32,4 +33,5 @@ def capture_face():
         }), 400
 
     save_face_embedding(payload.attempt_id, embedding)
+    cache_face_embedding(payload.attempt_id, embedding)
     return jsonify({"status": "FACE_REGISTERED"})

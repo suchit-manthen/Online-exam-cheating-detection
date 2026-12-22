@@ -3,17 +3,29 @@ import WebcamLib from "react-webcam";
 
 function Webcam({ onCapture, warningLevel }) {
   const webcamRef = useRef(null);
+  const onCaptureRef = useRef(onCapture);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      if (webcamRef.current) {
-        const imageSrc = webcamRef.current.getScreenshot();
-        if (imageSrc) onCapture(imageSrc);
+    onCaptureRef.current = onCapture;
+  }, [onCapture]);
+
+  useEffect(() => {
+    const interval = setInterval(async () => {
+      if (inFlightRef.current || !webcamRef.current) return;
+      const imageSrc = webcamRef.current.getScreenshot();
+      if (!imageSrc) return;
+
+      inFlightRef.current = true;
+      try {
+        await onCaptureRef.current(imageSrc);
+      } finally {
+        inFlightRef.current = false;
       }
-    }, 1000);
+    }, 1500);
 
     return () => clearInterval(interval);
-  }, [onCapture]);
+  }, []);
 
   // 🔥 BORDER COLOR LOGIC (FIXED)
   const isCritical =

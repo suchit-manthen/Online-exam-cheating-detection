@@ -142,9 +142,33 @@ function Exam() {
 
       const data = await res.json();
 
-      if (data.warning) setWarning(data.warning);
+      if (!res.ok) {
+        console.error("Analyze frame error:", data);
+        return;
+      }
+
+      if (data.status === "TERMINATED") {
+        setTerminated(true);
+        return;
+      }
+
+      if (data.warning) {
+        setWarning(data.warning);
+      } else if (data.phone_detected) {
+        setWarning("PHONE_DETECTED");
+      } else if (data.active_event === "MULTIPLE_FACES") {
+        setWarning("MULTIPLE_FACES");
+      } else if (data.active_event === "NO_FACE") {
+        setWarning("NO_FACE");
+      } else if (data.active_event === "LOOKING_LEFT" || data.active_event === "LOOKING_RIGHT") {
+        setWarning("LOOKING_AWAY");
+      } else if (data.active_event === "GAZE_LEFT" || data.active_event === "GAZE_RIGHT") {
+        setWarning("GAZE_AWAY");
+      } else {
+        setWarning(null);
+      }
+
       if (data.identity_mismatch) setWarning("IDENTITY_MISMATCH");
-      if (data.status === "TERMINATED") setTerminated(true);
 
     } catch (err) {
       console.error("Backend error:", err);
@@ -365,9 +389,14 @@ const getWarningStyle = (w) => {
 
 const getWarningMessage = (w) => {
   if (w === "PHONE_DETECTED") return "Cell phone detected.";
+  if (w === "MULTIPLE_FACES") return "Multiple faces detected in frame.";
+  if (w === "NO_FACE") return "No face detected. Please stay in front of the camera.";
+  if (w === "LOOKING_AWAY") return "Please keep looking at the screen.";
+  if (w === "GAZE_AWAY") return "Suspicious eye movement detected.";
   if (w === "FULLSCREEN_EXIT") return "You exited fullscreen. Return immediately or exam will terminate.";
   if (w === "FINAL_WARNING") return "Final warning.";
   if (w === "WARNING_YELLOW") return "Suspicious behavior detected.";
+  if (w === "WARNING") return "Warning: suspicious activity recorded.";
   if (w === "IDENTITY_MISMATCH") return "Identity mismatch detected.";
   return "Warning issued.";
 };
