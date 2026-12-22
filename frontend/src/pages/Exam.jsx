@@ -23,6 +23,7 @@ function Exam() {
   const [submitted, setSubmitted] = useState(false);
   const [attemptId] = useState(passedAttemptId);
   const [terminated, setTerminated] = useState(false);
+  const [terminationReason, setTerminationReason] = useState("");
   const [warning, setWarning] = useState(null);
 
   const [fullscreenWarning, setFullscreenWarning] = useState(false);
@@ -109,7 +110,10 @@ function Exam() {
       const data = await res.json();
 
       if (data.warning) setWarning(data.warning);
-      if (data.status === "TERMINATED") setTerminated(true);
+      if (data.status === "TERMINATED") {
+        setTerminationReason(data.termination_reason || "Multiple integrity violations detected.");
+        setTerminated(true);
+      }
 
     } catch (err) {
       console.error("Log failed:", err);
@@ -148,6 +152,7 @@ function Exam() {
       }
 
       if (data.status === "TERMINATED") {
+        setTerminationReason(data.termination_reason || "Multiple integrity violations detected.");
         setTerminated(true);
         return;
       }
@@ -197,7 +202,9 @@ function Exam() {
         <div style={styles.statusCard}>
           <div style={styles.iconCircleError}>!</div>
           <h2 style={styles.statusTitle}>Exam Terminated</h2>
-          <p style={styles.statusText}>Fullscreen violation or integrity breach detected.</p>
+          <p style={styles.statusText}>
+            {terminationReason || "Fullscreen violation or integrity breach detected."}
+          </p>
           <button style={styles.dangerBtn} onClick={() => navigate("/")}>Return Home</button>
         </div>
       </div>

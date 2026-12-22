@@ -11,14 +11,32 @@ function AdminDashboard() {
   const [attempts, setAttempts] = useState([]);
   const [filter, setFilter] = useState("ALL");
   const [searchTerm, setSearchTerm] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   
   const [showProfileMenu, setShowProfileMenu] = useState(false);
 
+  const fetchAttempts = async () => {
+    try {
+      setError("");
+      const res = await fetch(`${API_BASE}/admin/attempts`);
+      if (!res.ok) {
+        throw new Error(`Server returned ${res.status}`);
+      }
+      const data = await res.json();
+      setAttempts(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error("Fetch error:", err);
+      setError("Failed to load exam attempts from backend.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    fetch(`${API_BASE}/admin/attempts`)
-      .then(res => res.json())
-      .then(data => setAttempts(data))
-      .catch(err => console.error("Fetch error:", err));
+    fetchAttempts();
+    const interval = setInterval(fetchAttempts, 10000);
+    return () => clearInterval(interval);
   }, []);
 
   const filteredAttempts = attempts.filter(a => {
@@ -77,7 +95,7 @@ function AdminDashboard() {
             label="Total Sessions" 
             value={total} 
             accentColor="#3b82f6" // Blue
-            trend="+12% today"
+            trend={`${completed} completed`}
             trendColor="#166534"
             trendBg="#dcfce7"
           />
@@ -124,16 +142,36 @@ function AdminDashboard() {
             ))}
           </div>
 
-          <div style={styles.searchWrapper}>
-            <input 
-              type="text" 
-              placeholder="Search Student ID..." 
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              style={styles.searchInput}
-            />
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <div style={styles.searchWrapper}>
+              <input 
+                type="text" 
+                placeholder="Search Student ID..." 
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                style={styles.searchInput}
+              />
+            </div>
+            <button onClick={fetchAttempts} style={styles.viewBtn}>
+              Refresh
+            </button>
           </div>
         </div>
+
+        {error && (
+          <div style={{
+            background: "#fef2f2",
+            border: "1px solid #fecaca",
+            color: "#991b1b",
+            padding: "12px 16px",
+            borderRadius: 10,
+            marginBottom: 16,
+            fontSize: 14,
+            fontWeight: 500
+          }}>
+            {error}
+          </div>
+        )}
 
         {/* ================= DATA TABLE ================= */}
         <div style={styles.tableCard}>
@@ -145,12 +183,19 @@ function AdminDashboard() {
                 <th style={styles.th}>Started At</th>
                 <th style={styles.th}>Status</th>
                 <th style={styles.th}>Risk Score</th>
+                <th style={styles.th}>Reason / Events</th>
                 <th style={{...styles.th, textAlign: 'right'}}>Action</th>
               </tr>
             </thead>
 
             <tbody>
-              {filteredAttempts.length > 0 ? (
+              {loading ? (
+                <tr>
+                  <td colSpan="7" style={styles.emptyState}>
+                    Loading attempts...
+                  </td>
+                </tr>
+              ) : filteredAttempts.length > 0 ? (
                 filteredAttempts.map(a => (
                   <tr key={a.id} style={styles.row}>
                     <td style={styles.td}>
@@ -168,6 +213,14 @@ function AdminDashboard() {
                     <td style={styles.td}>
                       <RiskScore score={a.cheating_score} />
                     </td>
+                    <td style={{...styles.td, maxWidth: 320, fontSize: 13, color: "#475569"}}>
+                      <div>{a.flag_reason || "—"}</div>
+                      {a.event_count > 0 && (
+                        <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>
+                          {a.event_count} event{a.event_count === 1 ? "" : "s"} recorded
+                        </div>
+                      )}
+                    </td>
                     <td style={{...styles.td, textAlign: 'right'}}>
                       <button
                         style={styles.viewBtn}
@@ -180,7 +233,7 @@ function AdminDashboard() {
                 ))
               ) : (
                 <tr>
-                  <td colSpan="6" style={styles.emptyState}>
+                  <td colSpan="7" style={styles.emptyState}>
                     No attempts found matching your filters.
                   </td>
                 </tr>
@@ -232,9 +285,9 @@ const RiskScore = ({ score }) => {
   let color = "#10b981"; // Green
   let width = "10%";
   
-  if (score > 5) { color = "#f59e0b"; width = "40%"; } // Yellow
-  if (score > 12) { color = "#ef4444"; width = "80%"; } // Red
-  if (score > 20) { width = "100%"; }
+  if (score >= 5) { color = "#f59e0b"; width = "35%"; } // Warning
+  if (score >= 8) { color = "#ea580c"; width = "60%"; } // Flagged
+  if (score >= 15) { color = "#ef4444"; width = "100%"; } // Terminated
 
   return (
     <div style={styles.riskWrapper}>

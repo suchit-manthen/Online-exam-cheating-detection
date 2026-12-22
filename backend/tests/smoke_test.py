@@ -22,7 +22,12 @@ if BACKEND_DIR not in sys.path:
 from app import create_app
 from db.connection import db_cursor
 from services import proctoring_service as ps
-from services.scoring_service import compute_warning_level
+from services.scoring_service import (
+    check_termination_reason,
+    compute_final_status,
+    compute_warning_level,
+    summarize_attempt_reason,
+)
 
 
 def _make_dummy_jpeg_data_uri(width=640, height=480):
@@ -43,6 +48,27 @@ class ScoringServiceTests(unittest.TestCase):
         self.assertEqual(compute_warning_level(12), "FINAL_WARNING")
         self.assertEqual(compute_warning_level(14), "FINAL_WARNING")
         self.assertIsNone(compute_warning_level(15))
+
+    def test_repeat_termination_and_flagged_status(self):
+        # 2x PHONE_DETECTED terminates immediately even if score < 15
+        reason = check_termination_reason(10, {"PHONE_DETECTED": 2})
+        self.assertIsNotNone(reason)
+        self.assertIn("Phone Detected", reason)
+
+        # 2x MULTIPLE_FACES terminates immediately
+        reason_mf = check_termination_reason(12, {"MULTIPLE_FACES": 2})
+        self.assertIsNotNone(reason_mf)
+        self.assertIn("Multiple Faces", reason_mf)
+
+        # Score 8-14 without repeat rule -> FLAGGED on end
+        status, _ = compute_final_status(8, {"NO_FACE": 4})
+        self.assertEqual(status, "FLAGGED")
+        self.assertIn("Flagged", summarize_attempt_reason("FLAGGED", 8, {"NO_FACE": 4}))
+
+        # Score 0 -> COMPLETED clean
+        status_ok, _ = compute_final_status(0, {})
+        self.assertEqual(status_ok, "COMPLETED")
+        self.assertIn("Clean session", summarize_attempt_reason("COMPLETED", 0, {}))
 
 
 class ProctoringStateMachineTests(unittest.TestCase):
@@ -89,11 +115,8 @@ class ProctoringStateMachineTests(unittest.TestCase):
 
         responses, logged = self._run_sequence([
             (100.0, True, face_gaze),
-            (102.0, True, face_gaze),
-            (104.0, False, face_head),
-            (106.0, False, face_head),
-            (108.0, False, face_multi),
-            (110.0, False, face_multi),
+            (101.0, False, face_head),
+            (102.0, False, face_multi),
         ])
         event_names = [e[0] for e in logged]
         self.assertIn("PHONE_DETECTED", event_names)
@@ -101,14 +124,13 @@ class ProctoringStateMachineTests(unittest.TestCase):
         self.assertIn("LOOKING_RIGHT", event_names)
         self.assertIn("MULTIPLE_FACES", event_names)
         self.assertEqual(responses[0]["active_event"], "PHONE_DETECTED")
-        self.assertEqual(responses[5]["active_event"], "MULTIPLE_FACES")
+        self.assertEqual(responses[2]["active_event"], "MULTIPLE_FACES")
 
     def test_no_face_logging(self):
         no_face = {"faces": 0, "direction": "NONE", "gaze": "NONE", "gaze_event": None, "event": "NO_FACE", "face_crop": None}
         _, logged = self._run_sequence([
             (100.0, False, no_face),
-            (102.5, False, no_face),
-            (105.0, False, no_face),
+            (102.0, False, no_face),
         ])
         self.assertEqual([e[0] for e in logged], ["NO_FACE"])
 
@@ -209,12 +231,23 @@ class LiveApiSmokeTests(unittest.TestCase):
 
             ra = self.client.get(f"/admin/attempt/{aid}/details")
             self.assertEqual(ra.status_code, 200)
-            self.assertEqual(len(ra.get_json()["events"]), 1)
+            details = ra.get_json()
+            self.assertEqual(details["attempt"]["event_counts"].get("NO_FACE"), 1)
+            self.assertEqual(details["attempt"]["event_counts"].get("TAB_SWITCH"), 1)
+            self.assertIn("flag_reason", details["attempt"])
+            self.assertEqual(len(details["events"]), 2)
+
+            # Admin list endpoint includes flag_reason & event_count
+            rlst = self.client.get("/admin/attempts")
+            self.assertEqual(rlst.status_code, 200)
+            row = next(a for a in rlst.get_json() if a["id"] == aid)
+            self.assertIn("flag_reason", row)
+            self.assertEqual(row["event_count"], 2)
 
             # 5. End exam
             re_end = self.client.post("/end-exam", json={"attempt_id": aid})
             self.assertEqual(re_end.status_code, 200)
-            self.assertIn(re_end.get_json()["status"], ("COMPLETED", "TERMINATED"))
+            self.assertIn(re_end.get_json()["status"], ("COMPLETED", "FLAGGED", "TERMINATED"))
         finally:
             ps.clear_attempt_state(aid)
             with db_cursor(commit=True) as cur:

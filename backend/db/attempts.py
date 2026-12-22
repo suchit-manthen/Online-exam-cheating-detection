@@ -1,9 +1,14 @@
+from collections import defaultdict
 from datetime import datetime, timezone
 import json
 
 from config import Config
 from db.connection import db_cursor
-from services.scoring_service import compute_warning_level
+from services.scoring_service import (
+    compute_final_status,
+    compute_warning_level,
+    summarize_attempt_reason,
+)
 
 
 def create_attempt(user_id, exam_id):
@@ -25,12 +30,25 @@ def attempt_exists(attempt_id):
         return cur.fetchone() is not None
 
 
+def _fetch_event_counts(cur, attempt_id):
+    cur.execute(
+        """
+        SELECT event_type, COUNT(*)
+        FROM cheating_events
+        WHERE attempt_id = %s
+        GROUP BY event_type
+        """,
+        (attempt_id,)
+    )
+    return {row[0]: int(row[1]) for row in cur.fetchall()}
+
+
 def end_attempt(attempt_id, threshold=None):
     limit = threshold if threshold is not None else Config.TERMINATION_SCORE_THRESHOLD
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
-            SELECT cheating_score
+            SELECT cheating_score, status
             FROM exam_attempts
             WHERE id = %s
             FOR UPDATE
@@ -41,19 +59,26 @@ def end_attempt(attempt_id, threshold=None):
         if not row:
             return None
 
-        score = row[0]
-        status = "TERMINATED" if score >= limit else "COMPLETED"
-        cur.execute(
-            """
-            UPDATE exam_attempts
-            SET status = %s,
-                ended_at = NOW(),
-                last_heartbeat_at = NOW()
-            WHERE id = %s
-            """,
-            (status, attempt_id)
-        )
-        return {"status": status, "score": score}
+        score, current_status = row
+        event_counts = _fetch_event_counts(cur, attempt_id)
+
+        if current_status == "TERMINATED":
+            status = "TERMINATED"
+            reason = summarize_attempt_reason(status, score, event_counts, threshold=limit)
+        else:
+            status, _ = compute_final_status(score, event_counts, threshold=limit)
+            reason = summarize_attempt_reason(status, score, event_counts, threshold=limit)
+            cur.execute(
+                """
+                UPDATE exam_attempts
+                SET status = %s,
+                    ended_at = NOW(),
+                    last_heartbeat_at = NOW()
+                WHERE id = %s
+                """,
+                (status, attempt_id)
+            )
+        return {"status": status, "score": score, "reason": reason}
 
 
 def touch_heartbeat(attempt_id):
@@ -118,13 +143,16 @@ def evaluate_attempt(attempt_id, threshold=None):
         )
         row = cur.fetchone()
         if not row:
-            return {"status": None, "warning": None}
+            return {"status": None, "warning": None, "termination_reason": None}
 
         score, status = row
         admin_status = None
+        term_reason = None
 
         if score >= limit and status == "ONGOING":
             admin_status = "TERMINATED"
+            event_counts = _fetch_event_counts(cur, attempt_id)
+            term_reason = summarize_attempt_reason(admin_status, score, event_counts, threshold=limit)
             cur.execute(
                 """
                 UPDATE exam_attempts
@@ -139,6 +167,7 @@ def evaluate_attempt(attempt_id, threshold=None):
         return {
             "status": admin_status,
             "warning": compute_warning_level(score, limit),
+            "termination_reason": term_reason,
         }
 
 
@@ -161,6 +190,7 @@ def auto_flag_abandoned_attempts(timeout_minutes=None):
 
 def terminate_attempt(attempt_id):
     with db_cursor(commit=True) as cur:
+        now = datetime.now(timezone.utc)
         cur.execute(
             """
             UPDATE exam_attempts
@@ -169,7 +199,7 @@ def terminate_attempt(attempt_id):
                 last_heartbeat_at = %s
             WHERE id = %s
             """,
-            (datetime.now(timezone.utc), datetime.now(timezone.utc), attempt_id)
+            (now, now, attempt_id)
         )
 
 
@@ -177,23 +207,42 @@ def list_attempts():
     with db_cursor() as cur:
         cur.execute(
             """
-            SELECT id, user_id, exam_id, cheating_score, status, started_at
+            SELECT id, user_id, exam_id, cheating_score, status, started_at, ended_at
             FROM exam_attempts
             ORDER BY started_at DESC
             """
         )
         rows = cur.fetchall()
-        return [
-            {
-                "id": r[0],
-                "user_id": r[1],
-                "exam_id": r[2],
-                "cheating_score": r[3],
-                "status": r[4],
-                "started_at": str(r[5]),
-            }
-            for r in rows
-        ]
+
+        cur.execute(
+            """
+            SELECT attempt_id, event_type, COUNT(*)
+            FROM cheating_events
+            GROUP BY attempt_id, event_type
+            """
+        )
+        counts_by_attempt = defaultdict(dict)
+        for attempt_id, event_type, count in cur.fetchall():
+            counts_by_attempt[attempt_id][event_type] = int(count)
+
+        results = []
+        for r in rows:
+            attempt_id, user_id, exam_id, score, status, started_at, ended_at = r
+            event_counts = counts_by_attempt.get(attempt_id, {})
+            total_events = sum(event_counts.values())
+            results.append({
+                "id": attempt_id,
+                "user_id": user_id,
+                "exam_id": exam_id,
+                "cheating_score": score,
+                "status": status,
+                "started_at": str(started_at),
+                "ended_at": str(ended_at) if ended_at else None,
+                "event_count": total_events,
+                "event_counts": event_counts,
+                "flag_reason": summarize_attempt_reason(status, score, event_counts),
+            })
+        return results
 
 
 def list_attempt_events(attempt_id):
@@ -239,15 +288,26 @@ def get_attempt_details(attempt_id):
         )
         events = cur.fetchall()
 
+        event_counts = defaultdict(int)
+        for e in events:
+            event_counts[e[0]] += 1
+        event_counts = dict(event_counts)
+
+        score = attempt[2]
+        status = attempt[3]
+
         return {
             "attempt": {
                 "attempt_id": attempt_id,
                 "user_id": attempt[0],
                 "exam_id": attempt[1],
-                "cheating_score": attempt[2],
-                "status": attempt[3],
+                "cheating_score": score,
+                "status": status,
                 "started_at": str(attempt[4]),
                 "ended_at": str(attempt[5]) if attempt[5] else None,
+                "event_count": len(events),
+                "event_counts": event_counts,
+                "flag_reason": summarize_attempt_reason(status, score, event_counts),
             },
             "events": [
                 {

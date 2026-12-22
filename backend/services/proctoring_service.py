@@ -22,25 +22,20 @@ logger = logging.getLogger(__name__)
 # =================================================
 # THRESHOLDS & COOLDOWNS
 # =================================================
+# Clear visual events log immediately on first detection with a cooldown
+# so quick glances / phone checks between frames are never missed.
 NO_FACE_THRESHOLD = 2
-NO_FACE_TIME_WINDOW = 4
+NO_FACE_COOLDOWN = 6
 
-MULTIPLE_FACES_DURATION_THRESHOLD = 1.5
-MULTIPLE_FACES_COOLDOWN = 5
-
-PHONE_DURATION_THRESHOLD = 1.5
+MULTIPLE_FACES_COOLDOWN = 6
 PHONE_COOLDOWN = 6
-
-HEAD_DURATION_THRESHOLD = 1.5
-HEAD_COOLDOWN = 4
-
-GAZE_DURATION_THRESHOLD = 1.5
-GAZE_COOLDOWN = 4
+HEAD_COOLDOWN = 5
+GAZE_COOLDOWN = 5
 
 FACE_MISMATCH_THRESHOLD = 0.35
 FACE_MISMATCH_CONSECUTIVE = 3
 
-# Throttles to avoid overloading CPU & PostgreSQL on 1 Hz frames
+# Throttles to avoid overloading CPU & PostgreSQL
 IDENTITY_CHECK_INTERVAL_SECONDS = 5.0
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 
@@ -51,6 +46,7 @@ _state_lock = Lock()
 
 _last_face_seen = {}
 _no_face_counter = {}
+_last_no_face_logged = {}
 
 _multi_face_start_time = {}
 _last_multi_face_logged = {}
@@ -97,6 +93,7 @@ def clear_attempt_state(attempt_id):
         for mapping in (
             _last_face_seen,
             _no_face_counter,
+            _last_no_face_logged,
             _multi_face_start_time,
             _last_multi_face_logged,
             _phone_start_time,
@@ -118,6 +115,10 @@ def clear_attempt_state(attempt_id):
 def _merge_eval(response, eval_result):
     if eval_result.get("status"):
         response["status"] = eval_result["status"]
+    if eval_result.get("termination_reason") and not response.get("termination_reason"):
+        response["termination_reason"] = eval_result["termination_reason"]
+    if eval_result.get("cheating_score") is not None:
+        response["cheating_score"] = eval_result["cheating_score"]
     if response["warning"] is None and eval_result.get("warning"):
         response["warning"] = eval_result["warning"]
 
@@ -168,8 +169,10 @@ def process_frame(attempt_id, frame):
         "gaze": face_result.get("gaze", "CENTER"),
         "phone_detected": phone_detected,
         "active_event": "PHONE_DETECTED" if phone_detected else face_result.get("event"),
+        "cheating_score": None,
         "status": None,
         "warning": None,
+        "termination_reason": None,
     }
 
     last_eval = None
@@ -181,16 +184,11 @@ def process_frame(attempt_id, frame):
 
         # ---------------- PHONE ----------------
         if phone_detected:
-            state = _phone_start_time.get(attempt_id)
-            if not state:
-                _phone_start_time[attempt_id] = {"start": now}
-            else:
-                duration = now - state["start"]
-                last_logged = _last_phone_logged.get(attempt_id, 0)
-                if duration >= PHONE_DURATION_THRESHOLD and (now - last_logged > PHONE_COOLDOWN):
-                    last_eval = log_event_and_evaluate("PHONE_DETECTED", attempt_id)
-                    _last_phone_logged[attempt_id] = now
-                    logged_any = True
+            last_logged = _last_phone_logged.get(attempt_id, 0)
+            if now - last_logged >= PHONE_COOLDOWN:
+                last_eval = log_event_and_evaluate("PHONE_DETECTED", attempt_id)
+                _last_phone_logged[attempt_id] = now
+                logged_any = True
         else:
             _phone_start_time.pop(attempt_id, None)
 
@@ -200,12 +198,11 @@ def process_frame(attempt_id, frame):
         if event == "NO_FACE":
             _multi_face_start_time.pop(attempt_id, None)
             _no_face_counter[attempt_id] += 1
-            if (
-                _no_face_counter[attempt_id] >= NO_FACE_THRESHOLD
-                and now - _last_face_seen[attempt_id] > NO_FACE_TIME_WINDOW
-            ):
+            last_logged = _last_no_face_logged.get(attempt_id, 0)
+            if _no_face_counter[attempt_id] >= NO_FACE_THRESHOLD and (now - last_logged >= NO_FACE_COOLDOWN):
                 last_eval = log_event_and_evaluate("NO_FACE", attempt_id)
                 _no_face_counter[attempt_id] = 0
+                _last_no_face_logged[attempt_id] = now
                 logged_any = True
 
             if logged_any and last_eval is not None:
@@ -217,21 +214,15 @@ def process_frame(attempt_id, frame):
             _merge_eval(response, eval_to_use)
             should_clear = response["status"] == "TERMINATED"
         else:
-            _last_face_seen[attempt_id] = now
             _no_face_counter[attempt_id] = 0
 
             # ---------------- MULTIPLE FACES ----------------
             if event == "MULTIPLE_FACES":
-                state = _multi_face_start_time.get(attempt_id)
-                if not state:
-                    _multi_face_start_time[attempt_id] = {"start": now}
-                else:
-                    duration = now - state["start"]
-                    last_logged = _last_multi_face_logged.get(attempt_id, 0)
-                    if duration >= MULTIPLE_FACES_DURATION_THRESHOLD and (now - last_logged > MULTIPLE_FACES_COOLDOWN):
-                        last_eval = log_event_and_evaluate("MULTIPLE_FACES", attempt_id)
-                        _last_multi_face_logged[attempt_id] = now
-                        logged_any = True
+                last_logged = _last_multi_face_logged.get(attempt_id, 0)
+                if now - last_logged >= MULTIPLE_FACES_COOLDOWN:
+                    last_eval = log_event_and_evaluate("MULTIPLE_FACES", attempt_id)
+                    _last_multi_face_logged[attempt_id] = now
+                    logged_any = True
 
                 _head_start_time.pop(attempt_id, None)
                 _gaze_start_time.pop(attempt_id, None)
@@ -248,34 +239,24 @@ def process_frame(attempt_id, frame):
 
                 # ---------------- HEAD DIRECTION ----------------
                 current_head = event if event in ("LOOKING_LEFT", "LOOKING_RIGHT") else "CENTER"
-                head_state = _head_start_time.get(attempt_id)
                 if current_head != "CENTER":
-                    if not head_state or head_state["direction"] != current_head:
-                        _head_start_time[attempt_id] = {"direction": current_head, "start": now}
-                    else:
-                        duration = now - head_state["start"]
-                        last_logged = _last_head_logged.get(attempt_id, 0)
-                        if duration >= HEAD_DURATION_THRESHOLD and (now - last_logged > HEAD_COOLDOWN):
-                            last_eval = log_event_and_evaluate(current_head, attempt_id)
-                            _last_head_logged[attempt_id] = now
-                            logged_any = True
+                    last_logged = _last_head_logged.get(attempt_id, 0)
+                    if now - last_logged >= HEAD_COOLDOWN:
+                        last_eval = log_event_and_evaluate(current_head, attempt_id)
+                        _last_head_logged[attempt_id] = now
+                        logged_any = True
                 else:
                     _head_start_time.pop(attempt_id, None)
 
                 # ---------------- GAZE DIRECTION ----------------
                 gaze_event = face_result.get("gaze_event")
                 current_gaze = gaze_event if gaze_event in ("GAZE_LEFT", "GAZE_RIGHT") else "CENTER"
-                gaze_state = _gaze_start_time.get(attempt_id)
                 if current_gaze != "CENTER":
-                    if not gaze_state or gaze_state["direction"] != current_gaze:
-                        _gaze_start_time[attempt_id] = {"direction": current_gaze, "start": now}
-                    else:
-                        duration = now - gaze_state["start"]
-                        last_logged = _last_gaze_logged.get(attempt_id, 0)
-                        if duration >= GAZE_DURATION_THRESHOLD and (now - last_logged > GAZE_COOLDOWN):
-                            last_eval = log_event_and_evaluate(current_gaze, attempt_id)
-                            _last_gaze_logged[attempt_id] = now
-                            logged_any = True
+                    last_logged = _last_gaze_logged.get(attempt_id, 0)
+                    if now - last_logged >= GAZE_COOLDOWN:
+                        last_eval = log_event_and_evaluate(current_gaze, attempt_id)
+                        _last_gaze_logged[attempt_id] = now
+                        logged_any = True
                 else:
                     _gaze_start_time.pop(attempt_id, None)
 
@@ -299,6 +280,7 @@ def process_frame(attempt_id, frame):
                             log_event_and_evaluate("FACE_MISMATCH", attempt_id)
                             terminate_attempt(attempt_id)
                             response["status"] = "TERMINATED"
+                            response["termination_reason"] = "Terminated: Repeated Identity Mismatch"
                             terminated_by_identity = True
 
                 if not terminated_by_identity:

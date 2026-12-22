@@ -22,7 +22,7 @@ function Webcam({ onCapture, warningLevel }) {
       } finally {
         inFlightRef.current = false;
       }
-    }, 1500);
+    }, 500);
 
     return () => clearInterval(interval);
   }, []);

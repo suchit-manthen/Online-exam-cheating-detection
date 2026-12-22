@@ -21,5 +21,6 @@ def log_frontend_event():
     return jsonify({
         "status": result["status"],
         "warning": result["warning"],
+        "termination_reason": result.get("termination_reason"),
         "cheating_score": result["cheating_score"],
     })

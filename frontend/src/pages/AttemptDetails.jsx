@@ -12,17 +12,24 @@ function AttemptDetails() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    fetch(`${API_BASE}/admin/attempt/${id}/details`)
-      .then(res => res.json())
-      .then(json => {
+  const fetchDetails = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/attempt/${id}/details`);
+      if (!res.ok) {
+        setData(null);
+      } else {
+        const json = await res.json();
         setData(json);
-        setLoading(false);
-      })
-      .catch(err => {
-        console.error(err);
-        setLoading(false);
-      });
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchDetails();
   }, [id]);
 
   if (loading) return <div style={styles.loading}>Loading attempt data...</div>;
@@ -60,9 +67,51 @@ function AttemptDetails() {
               Reviewing session <strong>#{attempt.attempt_id}</strong> for User <strong>{attempt.user_id}</strong>
             </p>
           </div>
-          <div style={styles.headerActions}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
              <StatusBadge status={attempt.status} />
+             <button onClick={fetchDetails} style={{
+               border: "1px solid #cbd5e1",
+               background: "white",
+               color: "#334155",
+               padding: "8px 14px",
+               borderRadius: 8,
+               fontWeight: 600,
+               cursor: "pointer",
+               fontSize: 13
+             }}>
+               Refresh
+             </button>
           </div>
+        </div>
+
+        {/* ================= REASON BANNER ================= */}
+        <div style={{
+          padding: "16px 20px",
+          borderRadius: 12,
+          marginBottom: 24,
+          border: `1px solid ${attempt.status === "TERMINATED" ? "#fecaca" : attempt.status === "FLAGGED" ? "#fde68a" : "#bbf7d0"}`,
+          background: attempt.status === "TERMINATED" ? "#fef2f2" : attempt.status === "FLAGGED" ? "#fffbeb" : "#f0fdf4",
+          color: attempt.status === "TERMINATED" ? "#991b1b" : attempt.status === "FLAGGED" ? "#92400e" : "#166534",
+          fontWeight: 600,
+          fontSize: 14
+        }}>
+          <div>{attempt.flag_reason || "No summary available."}</div>
+          {attempt.event_counts && Object.keys(attempt.event_counts).length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+              {Object.entries(attempt.event_counts).map(([evt, count]) => (
+                <span key={evt} style={{
+                  background: "rgba(255,255,255,0.8)",
+                  border: "1px solid rgba(0,0,0,0.08)",
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  fontSize: 12,
+                  fontWeight: 600
+                }}>
+                  {evt.replace(/_/g, " ")} ×{count}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* ================= SUMMARY CARDS ================= */}
@@ -182,7 +231,11 @@ const EventBadge = ({ type }) => {
 
   if (type === "PHONE_DETECTED") style = { bg: "#fee2e2", color: "#991b1b", icon: "📱" };
   else if (type === "MULTIPLE_FACES") style = { bg: "#fee2e2", color: "#991b1b", icon: "👥" };
-  else if (type.includes("LOOKING")) style = { bg: "#fff7ed", color: "#c2410c", icon: "👀" };
+  else if (type === "FACE_MISMATCH" || type === "IDENTITY_MISMATCH_WARNING") style = { bg: "#fee2e2", color: "#991b1b", icon: "🪪" };
+  else if (type === "NO_FACE") style = { bg: "#fef3c7", color: "#92400e", icon: "🙈" };
+  else if (type.includes("LOOKING") || type.includes("GAZE")) style = { bg: "#fff7ed", color: "#c2410c", icon: "👀" };
+  else if (type.includes("COPY") || type.includes("PASTE")) style = { bg: "#fee2e2", color: "#991b1b", icon: "📋" };
+  else if (type.includes("FULLSCREEN")) style = { bg: "#fef3c7", color: "#92400e", icon: "🖥️" };
   else if (type === "TAB_SWITCH" || type === "WINDOW_BLUR") style = { bg: "#fffbeb", color: "#b45309", icon: "⚠️" };
   
   return (
