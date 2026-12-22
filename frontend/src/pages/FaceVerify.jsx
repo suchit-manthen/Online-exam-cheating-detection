@@ -14,6 +14,7 @@ import {
 
 function FaceVerify() {
   const webcamRef = useRef(null);
+  const startedRef = useRef(false);
   const navigate = useNavigate();
 
   const [attemptId, setAttemptId] = useState(null);
@@ -27,6 +28,8 @@ function FaceVerify() {
       navigate("/", { replace: true });
       return;
     }
+    if (startedRef.current) return;
+    startedRef.current = true;
 
     fetch(`${API_BASE}/start-exam`, {
       method: "POST",
@@ -39,7 +42,16 @@ function FaceVerify() {
           navigate("/", { replace: true });
           return null;
         }
-        return res.json();
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = typeof data?.error === "string"
+            ? data.error
+            : data?.error?.message || "Failed to initialize exam session.";
+          setError(msg);
+          setExamInitializing(false);
+          return null;
+        }
+        return data;
       })
       .then(data => {
         if (!data) return;
@@ -54,7 +66,11 @@ function FaceVerify() {
 
   // ---------------- CAPTURE & VERIFY ----------------
   const captureFace = async () => {
-    if (!webcamRef.current || !attemptId) {
+    if (!attemptId) {
+      setError("Exam session not initialized. Please refresh or sign in again.");
+      return;
+    }
+    if (!webcamRef.current) {
       setError("Camera not ready. Please wait.");
       return;
     }
@@ -86,7 +102,10 @@ function FaceVerify() {
       const data = await res.json();
   
       if (!res.ok) {
-        setError(data.error || "Face verification failed.");
+        const msg = typeof data?.error === "string"
+          ? data.error
+          : data?.error?.message || "Face verification failed.";
+        setError(msg);
         setLoading(false);
         return;
       }
@@ -158,10 +177,10 @@ function FaceVerify() {
 
           <button 
             onClick={captureFace} 
-            disabled={loading || examInitializing} 
+            disabled={loading || examInitializing || !attemptId} 
             style={{
               ...styles.btn,
-              ...(loading || examInitializing ? styles.btnDisabled : {})
+              ...(loading || examInitializing || !attemptId ? styles.btnDisabled : {})
             }}
           >
             {loading ? "Verifying Identity..." : "Verify & Start Exam"}
