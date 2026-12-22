@@ -1,3 +1,4 @@
+import json
 import logging
 
 from config import Config
@@ -32,11 +33,12 @@ def _fetch_event_counts(cur, attempt_id):
     return {row[0]: int(row[1]) for row in cur.fetchall()}
 
 
-def log_event_and_evaluate(event_type, attempt_id, threshold=None):
+def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=None, details=None):
     """
-    Atomically validate the attempt, insert the cheating event, increment score,
-    check score & repeat-violation termination thresholds, update last_heartbeat_at,
-    and terminate immediately if any threshold is breached.
+    Atomically validate the attempt, insert the cheating event (with optional evidence
+    thumbnail URL & structured JSONB details), increment score, check score &
+    repeat-violation termination thresholds, update last_heartbeat_at, and terminate
+    immediately if any threshold is breached.
     """
     limit = threshold if threshold is not None else Config.TERMINATION_SCORE_THRESHOLD
 
@@ -78,12 +80,13 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None):
 
         weight = get_event_weight(cur, event_type)
 
+        details_json = json.dumps(details) if details is not None else None
         cur.execute(
             """
-            INSERT INTO cheating_events (attempt_id, event_type, weight, created_at)
-            VALUES (%s, %s, %s, NOW())
+            INSERT INTO cheating_events (attempt_id, event_type, weight, evidence_url, details, created_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
             """,
-            (attempt_id, event_type, weight)
+            (attempt_id, event_type, weight, evidence_url, details_json)
         )
 
         new_score = current_score + weight

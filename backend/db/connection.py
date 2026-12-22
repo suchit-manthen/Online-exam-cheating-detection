@@ -24,12 +24,14 @@ def init_db_pool(database_url=None, minconn=None, maxconn=None):
         raise RuntimeError(
             "DATABASE_URL is not configured. Set it in backend/.env or environment variables."
         )
+    if dsn.startswith("postgres://"):
+        dsn = "postgresql://" + dsn[len("postgres://"):]
 
     with _pool_lock:
         if _pool is None:
             _min = minconn if minconn is not None else Config.DB_POOL_MIN
             _max = maxconn if maxconn is not None else Config.DB_POOL_MAX
-            _pool = ThreadedConnectionPool(_min, _max, dsn=dsn)
+            _pool = ThreadedConnectionPool(_min, _max, dsn=dsn, connect_timeout=10)
             logger.info("PostgreSQL connection pool initialized (min=%s, max=%s)", _min, _max)
     return _pool
 
@@ -46,20 +48,42 @@ def close_db_pool():
 
 @contextmanager
 def db_cursor(commit=False):
-    """Borrow a pooled connection and yield a cursor with automatic cleanup."""
+    """Borrow a pooled connection and yield a cursor with automatic cleanup and stale-socket eviction."""
     pool = init_db_pool()
     conn = pool.getconn()
+
+    # Discard stale/closed connections before executing queries (important on managed cloud PostgreSQL)
+    if conn.closed:
+        pool.putconn(conn, close=True)
+        conn = pool.getconn()
+
     cur = conn.cursor()
+    broken = False
     try:
         yield cur
         if commit:
             conn.commit()
+    except (psycopg2.OperationalError, psycopg2.InterfaceError):
+        broken = True
+        try:
+            if not conn.closed:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
     except Exception:
-        conn.rollback()
+        try:
+            if not conn.closed:
+                conn.rollback()
+        except Exception:
+            broken = True
         raise
     finally:
-        cur.close()
-        pool.putconn(conn)
+        try:
+            cur.close()
+        except Exception:
+            pass
+        pool.putconn(conn, close=broken or bool(conn.closed))
 
 
 def check_db_health():
@@ -80,5 +104,5 @@ def get_db():
         raise RuntimeError(
             "DATABASE_URL is not configured. Set it in backend/.env or environment variables."
         )
-    conn = psycopg2.connect(Config.DATABASE_URL)
+    conn = psycopg2.connect(Config.DATABASE_URL, connect_timeout=10)
     return conn, conn.cursor()

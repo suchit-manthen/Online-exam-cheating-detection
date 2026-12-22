@@ -1,6 +1,25 @@
-# AI-Based Online Exam Proctoring System
+# SecureExam — AI-Based Online Exam Proctoring System
 
 An AI-powered online examination and proctoring platform built with **Flask + PostgreSQL + MediaPipe + YOLO11 + DeepFace** on the backend and **React + Vite** on the frontend.
+
+> **Deployment:** Configure your live URLs below once deployed (see [DEPLOYMENT.md](./DEPLOYMENT.md)).
+> - Frontend (Vercel): _`<your-frontend-url>`_
+> - Backend Health (Render): _`<your-backend-url>/health`_
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["React SPA (Vite)"] -->|"JWT Bearer / REST"| API["Flask Blueprints"]
+    API -->|"Cooldowns, Counters, Embedding Cache"| Store["Bounded LRU/TTL StateStore"]
+    API -->|"Parameterized SQL + SELECT ... FOR UPDATE"| DB[("PostgreSQL (Threaded Pool)")]
+    API -->|"Lazy, Thread-Safe Inference"| CV["CV Pipeline"]
+    CV --> Face["MediaPipe FaceMesh (Haar fallback)"]
+    CV --> Phone["YOLO11 Phone Detector"]
+    CV --> ID["DeepFace Facenet512"]
+```
 
 ---
 
@@ -9,12 +28,12 @@ An AI-powered online examination and proctoring platform built with **Flask + Po
 ### Security & Authentication
 - **JWT Bearer authentication** (`POST /auth/register`, `POST /auth/login`, `GET /auth/me`) with Werkzeug password hashing.
 - **Role-based access control** (`student` vs `admin`) — all `/admin/*` endpoints require `admin`, and exam/proctoring routes enforce attempt ownership.
-- **Anti-tampering:** strict frontend event allowlist, 3s per-event dedup cooldown, sliding-window rate limiting (`429` + `Retry-After`), 5 MB payload cap, and server-side exam grading.
+- **Anti-tampering:** strict frontend event allowlist, per-event dedup cooldowns, sliding-window rate limiting (`429` + `Retry-After`), 5 MB payload cap, and server-side exam grading.
 
 ### AI Proctoring & Monitoring
-- Single-pass **MediaPipe FaceMesh** (`static_image_mode=True`, thread-safe) for face count, distance-normalized head pose, and eye gaze tracking.
+- Single-pass **MediaPipe FaceMesh** (`static_image_mode=True`, thread-safe) for face count, distance-normalized head pose, and eye gaze tracking (with OpenCV Haar fallback).
 - **YOLO11** mobile phone detection (`conf=0.30`, `imgsz=416`, thread-safe).
-- **DeepFace (Facenet512)** continuous identity verification (throttled to every 5s with in-memory embedding caching).
+- **DeepFace (Facenet512)** continuous identity verification (throttled with in-memory embedding caching).
 - Browser monitoring: tab switch, window blur, copy/paste blocking, and fullscreen enforcement.
 - **Bounded LRU + TTL `StateStore`** seam ready to swap to Redis for multi-worker deployments.
 
@@ -29,8 +48,17 @@ An AI-powered online examination and proctoring platform built with **Flask + Po
 | `2× PHONE_DETECTED`, `2× MULTIPLE_FACES`, `1× FULLSCREEN_TERMINATED`, or repeated `FACE_MISMATCH` | **`TERMINATED`** immediately with exact reason |
 
 ### Admin Dashboard
-- Auto-refreshing attempts table (every 10s) with manual **Refresh**, search, status filters, **Reason / Events** column, and **CSV Export** (`GET /admin/attempts/export`).
+- Auto-refreshing attempts table (every 10s) with manual **Refresh**, search, status filters, **Flag Abandoned**, **Reason / Events** summary, and **CSV Export** (`GET /admin/attempts/export`).
 - Detailed attempt view with color-coded **Reason Banner**, event count pills, and chronological violation log with cumulative score.
+
+---
+
+## Engineering Trade-offs
+
+- **Raw parameterized SQL + `ThreadedConnectionPool` over an ORM:** Predictable query plans, lower cold-start overhead on memory-constrained containers, and explicit row-level locking (`SELECT ... FOR UPDATE`) for atomic risk-score updates and termination checks.
+- **Bounded LRU + TTL `StateStore` (`InMemoryStateStore`):** Zero extra infra needed for single-worker dev/demo deployments, bounded memory via TTL and max-entry eviction, and a clean interface seam to drop in `RedisStateStore` for multi-worker horizontal scaling.
+- **Lazy, thread-safe ML initialization:** MediaPipe, YOLO11, and DeepFace initialize on first use behind locks rather than at boot, keeping Gunicorn startup fast and preventing OOM crashes when optional ML flags are disabled.
+- **Cooldowns + consecutive-frame counters:** Prevents burst duplicate logging and reduces false positives from brief transient frames without spamming PostgreSQL writes.
 
 ---
 
@@ -43,6 +71,7 @@ backend/
   schemas.py                # Request payload validation & base64 image decoding
   db/
     schema.sql              # Idempotent PostgreSQL schema + seeded event_weights
+    migrate.py              # Schema initialization & migration runner
     connection.py           # ThreadedConnectionPool + db_cursor() context manager
     users.py                # User CRUD + optional demo account seeding
     attempts.py             # Attempt lifecycle, heartbeats, flag reasons, admin queries
@@ -64,7 +93,8 @@ backend/
     smoke_test.py           # Unit, auth/RBAC, StateStore, live DB & concurrency tests
 frontend/
   src/pages/                # Login, FaceVerify, Exam, AdminDashboard, AttemptDetails
-  src/components/           # Webcam (in-flight guard), Timer, Question
+  src/components/           # AppHeader, ConfirmDialog, Icons, ProtectedRoute, StatusBadge, Timer, Webcam
+  src/config/               # api.js (shared fetch wrapper & error normalization)
   src/utils/                # auth.js, monitor.js, clipboard.js, fullscreen.js
 docker-compose.yml          # PostgreSQL + Backend + Frontend
 ```
@@ -118,6 +148,7 @@ docker compose up --build
 ## Running Tests
 ```powershell
 backend\venv\Scripts\python.exe backend\tests\smoke_test.py
+npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
@@ -126,6 +157,6 @@ npm --prefix frontend run build
 ## Key API Endpoints
 - `GET /health` · `GET /ready`
 - `POST /auth/register` · `POST /auth/login` · `GET /auth/me`
-- `GET /exams/<exam_id>/questions` · `POST /start-exam` · `POST /end-exam`
+- `GET /exams` · `GET /exams/<exam_id>/questions` · `POST /start-exam` · `POST /end-exam`
 - `POST /capture-face` · `POST /analyze-frame` · `POST /log-event`
 - `GET /admin/attempts` · `GET /admin/attempts/export` · `POST /admin/attempts/flag-abandoned` · `GET /admin/attempt/<id>/details`

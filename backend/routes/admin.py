@@ -2,7 +2,7 @@ import csv
 import io
 import logging
 
-from flask import Blueprint, Response, jsonify
+from flask import Blueprint, Response, jsonify, request
 
 from db.attempts import (
     auto_flag_abandoned_attempts,
@@ -10,7 +10,9 @@ from db.attempts import (
     list_attempt_events,
     list_attempts,
 )
+from routes import api_error
 from services.auth_service import require_auth, require_role
+from services.exam_service import create_exam_with_questions, list_available_exams
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ def admin_attempts():
 
 
 @admin_bp.route("/attempts/export", methods=["GET"])
+@admin_bp.route("/attempts/export.csv", methods=["GET"])
 @require_auth
 @require_role("admin")
 def export_attempts_csv():
@@ -84,5 +87,30 @@ def admin_attempt_events(attempt_id):
 def admin_attempt_details(attempt_id):
     details = get_attempt_details(attempt_id)
     if details is None:
-        return jsonify({"error": {"code": "NOT_FOUND", "message": "Attempt not found"}}), 404
+        return api_error(404, "NOT_FOUND", "Attempt not found")
     return jsonify(details)
+
+
+@admin_bp.route("/exams", methods=["GET"])
+@require_auth
+@require_role("admin")
+def admin_list_exams():
+    return jsonify({"exams": list_available_exams(include_inactive=True)})
+
+
+@admin_bp.route("/exams", methods=["POST"])
+@require_auth
+@require_role("admin")
+def admin_create_exam():
+    body = request.get_json(silent=True) or {}
+    try:
+        created = create_exam_with_questions(
+            exam_id=body.get("exam_id"),
+            title=body.get("title"),
+            description=body.get("description", ""),
+            duration_seconds=body.get("duration_seconds", 1800),
+            questions=body.get("questions"),
+        )
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+    return jsonify({"exam": created}), 201

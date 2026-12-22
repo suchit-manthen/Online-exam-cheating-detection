@@ -1,70 +1,167 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { API_BASE } from "../config/api";
-import { authHeaders, clearAuth, getToken } from "../utils/auth";
+import AppHeader from "../components/AppHeader";
+import {
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  FlagIcon,
+  RefreshIcon,
+  SearchIcon,
+} from "../components/Icons";
+import StatusBadge from "../components/StatusBadge";
+import { API_BASE, apiRequest } from "../config/api";
+import { authHeaders, clearAuth } from "../utils/auth";
 
-// INSTRUCTIONS:
-// Ensure you have this font imported in your index.html or index.css:
-// @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+const FILTER_OPTIONS = ["ALL", "ONGOING", "FLAGGED", "TERMINATED", "COMPLETED"];
 
-function AdminDashboard() {
+function formatDateTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function RiskMeter({ score = 0 }) {
+  const pct = Math.min(100, Math.max(6, Math.round((score / 15) * 100)));
+  let color = "var(--success)";
+  if (score >= 15) color = "var(--danger)";
+  else if (score >= 8) color = "#d97706";
+  else if (score >= 5) color = "#ca8a04";
+
+  return (
+    <div className="risk-meter">
+      <div className="risk-track" aria-hidden="true">
+        <div className="risk-fill" style={{ width: `${pct}%`, backgroundColor: color }} />
+      </div>
+      <span className="mono" style={{ fontSize: "0.8125rem", fontWeight: 600, color }}>
+        {score} pts
+      </span>
+    </div>
+  );
+}
+
+export default function AdminDashboard() {
   const navigate = useNavigate();
+
+  const [activeTab, setActiveTab] = useState("SESSIONS");
+  const [exams, setExams] = useState([]);
+  const [examForm, setExamForm] = useState({
+    exam_id: "",
+    title: "",
+    description: "",
+    duration_minutes: 30,
+    question: "",
+    options: ["", "", "", ""],
+    correct_index: 0,
+  });
+  const [savingExam, setSavingExam] = useState(false);
+
   const [attempts, setAttempts] = useState([]);
   const [filter, setFilter] = useState("ALL");
   const [searchTerm, setSearchTerm] = useState("");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [flagging, setFlagging] = useState(false);
   const [error, setError] = useState("");
-  
-  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [lastUpdated, setLastUpdated] = useState(null);
 
-  const fetchAttempts = async () => {
+  useEffect(() => {
+    document.title = "Admin Dashboard | SecureExam";
+  }, []);
+
+  const fetchAttempts = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!silent) setRefreshing(true);
+      try {
+        setError("");
+        const data = await apiRequest("/admin/attempts", {
+          onUnauthorized: () => navigate("/", { replace: true }),
+        });
+        setAttempts(Array.isArray(data) ? data : []);
+        setLastUpdated(new Date());
+      } catch (err) {
+        if (err.status === 403) {
+          navigate("/", { replace: true });
+          return;
+        }
+        setError(err.message || "Failed to load exam attempts.");
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [navigate]
+  );
+
+  const fetchExams = useCallback(async () => {
     try {
-      setError("");
-      const res = await fetch(`${API_BASE}/admin/attempts`, {
-        headers: authHeaders(),
+      const data = await apiRequest("/admin/exams", {
+        onUnauthorized: () => navigate("/", { replace: true }),
       });
-      if (res.status === 401 || res.status === 403) {
-        clearAuth();
-        navigate("/", { replace: true });
-        return;
-      }
-      if (!res.ok) {
-        throw new Error(`Server returned ${res.status}`);
-      }
-      const data = await res.json();
-      setAttempts(Array.isArray(data) ? data : []);
+      setExams(Array.isArray(data?.exams) ? data.exams : []);
     } catch (err) {
-      console.error("Fetch error:", err);
-      setError("Failed to load exam attempts from backend.");
+      setError(err.message || "Failed to load exams.");
+    }
+  }, [navigate]);
+
+  useEffect(() => {
+    fetchAttempts({ silent: true });
+    fetchExams();
+    const interval = setInterval(() => fetchAttempts({ silent: true }), 10000);
+    return () => clearInterval(interval);
+  }, [fetchAttempts, fetchExams]);
+
+  const handleCreateExam = async (e) => {
+    e.preventDefault();
+    setSavingExam(true);
+    setError("");
+    setNotice("");
+    try {
+      const cleanedOpts = examForm.options.map((o) => o.trim()).filter(Boolean);
+      const res = await apiRequest("/admin/exams", {
+        method: "POST",
+        body: {
+          exam_id: examForm.exam_id,
+          title: examForm.title,
+          description: examForm.description,
+          duration_seconds: Math.max(60, Number(examForm.duration_minutes || 30) * 60),
+          questions: [
+            {
+              question: examForm.question,
+              options: cleanedOpts,
+              correct_index: Number(examForm.correct_index),
+            },
+          ],
+        },
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      setNotice(`Saved exam "${res.exam.title}" (${res.exam.exam_id}).`);
+      setExamForm({
+        exam_id: "",
+        title: "",
+        description: "",
+        duration_minutes: 30,
+        question: "",
+        options: ["", "", "", ""],
+        correct_index: 0,
+      });
+      await fetchExams();
+    } catch (err) {
+      setError(err.message || "Failed to save exam.");
     } finally {
-      setLoading(false);
+      setSavingExam(false);
     }
   };
 
-  useEffect(() => {
-    if (!getToken()) {
-      navigate("/", { replace: true });
-      return;
-    }
-    fetchAttempts();
-    const interval = setInterval(fetchAttempts, 10000);
-    return () => clearInterval(interval);
-  }, [navigate]);
-
-  const filteredAttempts = attempts.filter(a => {
-    const matchesStatus = filter === "ALL" || a.status === filter;
-    const matchesSearch = a.user_id.toLowerCase().includes(searchTerm.toLowerCase());
-    return matchesStatus && matchesSearch;
-  });
-
-  const total = attempts.length;
-  const completed = attempts.filter(a => a.status === "COMPLETED").length;
-  const ongoing = attempts.filter(a => a.status === "ONGOING").length;
-  const flagged = attempts.filter(a => a.status === "FLAGGED").length;
-  const terminated = attempts.filter(a => a.status === "TERMINATED").length;
-
   const handleExportCsv = async () => {
     try {
+      setError("");
       const res = await fetch(`${API_BASE}/admin/attempts/export`, {
         headers: authHeaders(),
       });
@@ -87,475 +184,440 @@ function AdminDashboard() {
     }
   };
 
-  const handleLogout = () => {
-    clearAuth();
-    navigate("/");
+  const handleFlagAbandoned = async () => {
+    setFlagging(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await apiRequest("/admin/attempts/flag-abandoned", {
+        method: "POST",
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      const count = res?.flagged ?? 0;
+      setNotice(
+        count > 0
+          ? `Flagged ${count} abandoned exam session${count === 1 ? "" : "s"}.`
+          : "No abandoned ongoing sessions found."
+      );
+      await fetchAttempts({ silent: true });
+    } catch (err) {
+      setError(err.message || "Failed to check abandoned sessions.");
+    } finally {
+      setFlagging(false);
+    }
   };
 
+  const counts = useMemo(() => {
+    const map = { ALL: attempts.length, ONGOING: 0, FLAGGED: 0, TERMINATED: 0, COMPLETED: 0 };
+    for (const a of attempts) {
+      if (map[a.status] !== undefined) map[a.status] += 1;
+    }
+    return map;
+  }, [attempts]);
+
+  const avgScore = useMemo(() => {
+    const graded = attempts.filter((a) => a.submission && a.submission.total_questions > 0);
+    if (graded.length === 0) return null;
+    const sum = graded.reduce((acc, a) => acc + a.submission.percentage, 0);
+    return Math.round((sum / graded.length) * 10) / 10;
+  }, [attempts]);
+
+  const filteredAttempts = useMemo(() => {
+    const query = searchTerm.trim().toLowerCase();
+    return attempts.filter((a) => {
+      const matchesStatus = filter === "ALL" || a.status === filter;
+      const userId = String(a.user_id || "").toLowerCase();
+      const examId = String(a.exam_id || "").toLowerCase();
+      const matchesSearch = !query || userId.includes(query) || examId.includes(query) || String(a.id).includes(query);
+      return matchesStatus && matchesSearch;
+    });
+  }, [attempts, filter, searchTerm]);
+
   return (
-    <div style={styles.page}>
-      {/* HEADER */}
-      <header style={styles.header}>
-        <div style={styles.brand}>
-          <h1>SecureExam Admin</h1>
-        </div>
+    <div className="page-shell">
+      <a href="#admin-main" className="skip-link visually-hidden">
+        Skip to main content
+      </a>
+      <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
 
-        <div 
-          style={styles.profileWrapper}
-          onMouseEnter={() => setShowProfileMenu(true)}
-          onMouseLeave={() => setShowProfileMenu(false)}
-        >
-          <div style={styles.profile}>
-            <span style={styles.adminBadge}>Administrator</span>
-            <div style={styles.avatar}>AD</div>
+      <main id="admin-main" className="container" tabIndex={-1}>
+        <div className="page-title-row">
+          <div>
+            <h1 className="page-title">Proctoring Overview</h1>
+            <p className="page-subtitle">
+              Audit active and completed exam sessions, academic scores, and integrity events.
+              {lastUpdated && (
+                <span>
+                  {" "}
+                  • Updated {lastUpdated.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                </span>
+              )}
+            </p>
           </div>
 
-          {showProfileMenu && (
-            <div style={styles.dropdownMenu}>
-              <button 
-                onClick={handleLogout} 
-                style={styles.logoutBtn}
-                onMouseEnter={(e) => e.target.style.background = '#fef2f2'}
-                onMouseLeave={(e) => e.target.style.background = 'transparent'}
-              >
-                Sign Out
-              </button>
-            </div>
-          )}
-        </div>
-      </header>
-
-      <main style={styles.container}>
-        {/* ================= STATS ROW ================= */}
-        <div style={styles.statsGrid}>
-          <StatCard 
-            label="Total Sessions" 
-            value={total} 
-            accentColor="#3b82f6" // Blue
-            trend={`${completed} completed`}
-            trendColor="#166534"
-            trendBg="#dcfce7"
-          />
-          <StatCard 
-            label="Active Exams" 
-            value={ongoing} 
-            accentColor="#6366f1" // Indigo
-            trend="Live Now"
-            trendColor="#1e40af"
-            trendBg="#dbeafe"
-          />
-          <StatCard 
-            label="Flagged Incidents" 
-            value={flagged} 
-            accentColor="#f59e0b" // Amber
-            trend="Needs Review"
-            trendColor="#92400e"
-            trendBg="#fef3c7"
-          />
-          <StatCard 
-            label="Terminated" 
-            value={terminated} 
-            accentColor="#ef4444" // Red
-            trend="High Risk"
-            trendColor="#991b1b"
-            trendBg="#fee2e2"
-          />
-        </div>
-
-        {/* ================= CONTROLS ROW ================= */}
-        <div style={styles.controls}>
-          <div style={styles.tabs}>
-            {["ALL", "ONGOING", "FLAGGED", "TERMINATED", "COMPLETED"].map(f => (
-              <button
-                key={f}
-                onClick={() => setFilter(f)}
-                style={{
-                  ...styles.tabBtn,
-                  ...(filter === f ? styles.tabBtnActive : {})
-                }}
-              >
-                {f.charAt(0) + f.slice(1).toLowerCase()}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-            <div style={styles.searchWrapper}>
-              <input 
-                type="text" 
-                placeholder="Search Student ID..." 
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                style={styles.searchInput}
-              />
-            </div>
-            <button onClick={fetchAttempts} style={styles.viewBtn}>
-              Refresh
+          <div className="header-actions">
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={handleFlagAbandoned}
+              disabled={flagging}
+            >
+              <FlagIcon size={14} />
+              <span>{flagging ? "Scanning..." : "Flag Abandoned"}</span>
             </button>
-            <button onClick={handleExportCsv} style={styles.viewBtn}>
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => fetchAttempts()}
+              disabled={refreshing}
+            >
+              <RefreshIcon size={15} />
+              <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={handleExportCsv}
+            >
               Export CSV
             </button>
           </div>
         </div>
 
-        {error && (
-          <div style={{
-            background: "#fef2f2",
-            border: "1px solid #fecaca",
-            color: "#991b1b",
-            padding: "12px 16px",
-            borderRadius: 10,
-            marginBottom: 16,
-            fontSize: 14,
-            fontWeight: 500
-          }}>
-            {error}
+        {/* KPI SUMMARY STRIP */}
+        <section className="kpi-grid" aria-label="Session statistics">
+          <div className="card kpi-card">
+            <p className="kpi-label">Total Sessions</p>
+            <p className="kpi-value mono">{counts.ALL}</p>
+            <span className="kpi-meta">{counts.COMPLETED} completed normally</span>
+          </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Active Now</p>
+            <p className="kpi-value mono" style={{ color: "var(--info)" }}>
+              {counts.ONGOING}
+            </p>
+            <span className="kpi-meta">Live heartbeat monitored</span>
+          </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Flagged for Review</p>
+            <p className="kpi-value mono" style={{ color: "var(--warning)" }}>
+              {counts.FLAGGED}
+            </p>
+            <span className="kpi-meta">Elevated risk or abandoned</span>
+          </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Terminated</p>
+            <p className="kpi-value mono" style={{ color: "var(--danger)" }}>
+              {counts.TERMINATED}
+            </p>
+            <span className="kpi-meta">Auto-stopped on breach</span>
+          </div>
+          <div className="card kpi-card">
+            <p className="kpi-label">Average Score</p>
+            <p className="kpi-value mono">{avgScore !== null ? `${avgScore}%` : "—"}</p>
+            <span className="kpi-meta">Across graded submissions</span>
+          </div>
+        </section>
+
+        {notice && (
+          <div className="alert alert--success" role="status" style={{ marginBottom: "1rem" }}>
+            <CheckCircleIcon size={18} />
+            <span>{notice}</span>
           </div>
         )}
 
-        {/* ================= DATA TABLE ================= */}
-        <div style={styles.tableCard}>
-          <table style={styles.table}>
+        {error && (
+          <div className="alert alert--error" role="alert" style={{ marginBottom: "1rem" }}>
+            <AlertTriangleIcon size={18} />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {/* VIEW SWITCHER */}
+        <div className="filter-tabs" role="tablist" aria-label="Admin console sections" style={{ marginBottom: "1.25rem" }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "SESSIONS"}
+            className={`filter-tab ${activeTab === "SESSIONS" ? "filter-tab--active" : ""}`}
+            onClick={() => setActiveTab("SESSIONS")}
+          >
+            <span>Sessions</span>
+            <span className="filter-count mono">{counts.ALL}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "EXAMS"}
+            className={`filter-tab ${activeTab === "EXAMS" ? "filter-tab--active" : ""}`}
+            onClick={() => setActiveTab("EXAMS")}
+          >
+            <span>Exam Management</span>
+            <span className="filter-count mono">{exams.length}</span>
+          </button>
+        </div>
+
+        {activeTab === "EXAMS" ? (
+          <div style={{ display: "grid", gap: "1.25rem" }}>
+            <section className="card" style={{ padding: "1.25rem" }}>
+              <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.75rem" }}>Configured Exams</h2>
+              <div className="table-wrapper">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Exam ID</th>
+                      <th scope="col">Title</th>
+                      <th scope="col">Duration</th>
+                      <th scope="col">Questions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {exams.length > 0 ? (
+                      exams.map((ex) => (
+                        <tr key={ex.exam_id}>
+                          <th scope="row" className="mono">{ex.exam_id}</th>
+                          <td>{ex.title}</td>
+                          <td className="mono">{Math.round((ex.duration_seconds || 0) / 60)} min</td>
+                          <td className="mono">{ex.question_count}</td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={4} style={{ textAlign: "center", padding: "1.5rem", color: "var(--text-muted)" }}>
+                          No exams found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="card" style={{ padding: "1.25rem" }}>
+              <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.75rem" }}>Create / Replace Exam</h2>
+              <form onSubmit={handleCreateExam} style={{ display: "grid", gap: "0.75rem" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "0.75rem" }}>
+                  <input
+                    className="search-input"
+                    style={{ paddingInlineStart: "0.75rem" }}
+                    placeholder="Exam ID (e.g. cs_midterm_1)"
+                    value={examForm.exam_id}
+                    onChange={(e) => setExamForm((prev) => ({ ...prev, exam_id: e.target.value }))}
+                    required
+                  />
+                  <input
+                    className="search-input"
+                    style={{ paddingInlineStart: "0.75rem" }}
+                    placeholder="Exam Title"
+                    value={examForm.title}
+                    onChange={(e) => setExamForm((prev) => ({ ...prev, title: e.target.value }))}
+                    required
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={240}
+                    className="search-input"
+                    style={{ paddingInlineStart: "0.75rem" }}
+                    placeholder="Duration (minutes)"
+                    value={examForm.duration_minutes}
+                    onChange={(e) => setExamForm((prev) => ({ ...prev, duration_minutes: e.target.value }))}
+                    required
+                  />
+                </div>
+                <input
+                  className="search-input"
+                  style={{ paddingInlineStart: "0.75rem" }}
+                  placeholder="Short description (optional)"
+                  value={examForm.description}
+                  onChange={(e) => setExamForm((prev) => ({ ...prev, description: e.target.value }))}
+                />
+                <input
+                  className="search-input"
+                  style={{ paddingInlineStart: "0.75rem" }}
+                  placeholder="Question 1 prompt"
+                  value={examForm.question}
+                  onChange={(e) => setExamForm((prev) => ({ ...prev, question: e.target.value }))}
+                  required
+                />
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0.75rem" }}>
+                  {examForm.options.map((opt, idx) => (
+                    <input
+                      key={idx}
+                      className="search-input"
+                      style={{ paddingInlineStart: "0.75rem" }}
+                      placeholder={`Option ${String.fromCharCode(65 + idx)}`}
+                      value={opt}
+                      onChange={(e) => {
+                        const next = [...examForm.options];
+                        next[idx] = e.target.value;
+                        setExamForm((prev) => ({ ...prev, options: next }));
+                      }}
+                      required={idx < 2}
+                    />
+                  ))}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", flexWrap: "wrap" }}>
+                  <label style={{ fontSize: "0.875rem", color: "var(--text-secondary)" }}>
+                    Correct option index:{" "}
+                    <select
+                      value={examForm.correct_index}
+                      onChange={(e) => setExamForm((prev) => ({ ...prev, correct_index: Number(e.target.value) }))}
+                    >
+                      <option value={0}>A (0)</option>
+                      <option value={1}>B (1)</option>
+                      <option value={2}>C (2)</option>
+                      <option value={3}>D (3)</option>
+                    </select>
+                  </label>
+                  <button type="submit" className="btn btn--primary btn--sm" disabled={savingExam}>
+                    {savingExam ? "Saving..." : "Save Exam"}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        ) : (
+          <>
+        {/* FILTER & SEARCH TOOLBAR */}
+        <div className="toolbar">
+          <div className="filter-tabs" role="group" aria-label="Filter sessions by status">
+            {FILTER_OPTIONS.map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                className={`filter-tab ${filter === opt ? "filter-tab--active" : ""}`}
+                aria-pressed={filter === opt}
+                onClick={() => setFilter(opt)}
+              >
+                <span>{opt === "ALL" ? "All" : opt.charAt(0) + opt.slice(1).toLowerCase()}</span>
+                <span className="filter-count mono">{counts[opt]}</span>
+              </button>
+            ))}
+          </div>
+
+          <search className="toolbar-right">
+            <div className="search-box">
+              <span className="search-box-icon">
+                <SearchIcon size={15} />
+              </span>
+              <label htmlFor="attempt-search" className="visually-hidden">
+                Search by student email, exam ID, or session ID
+              </label>
+              <input
+                id="attempt-search"
+                type="search"
+                className="search-input"
+                placeholder="Search student, exam, or #ID..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </div>
+          </search>
+        </div>
+
+        {/* RESPONSIVE ATTEMPTS TABLE */}
+        <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="attempts-table-caption">
+          <table className="data-table data-table--responsive">
+            <caption id="attempts-table-caption">
+              Exam sessions ({filteredAttempts.length} shown)
+            </caption>
             <thead>
               <tr>
-                <th style={styles.th}>Student ID</th>
-                <th style={styles.th}>Exam ID</th>
-                <th style={styles.th}>Started At</th>
-                <th style={styles.th}>Status</th>
-                <th style={styles.th}>Risk Score</th>
-                <th style={styles.th}>Reason / Events</th>
-                <th style={{...styles.th, textAlign: 'right'}}>Action</th>
+                <th scope="col">Student</th>
+                <th scope="col">Exam</th>
+                <th scope="col">Score</th>
+                <th scope="col">Started</th>
+                <th scope="col">Status</th>
+                <th scope="col">Risk Score</th>
+                <th scope="col">Summary</th>
+                <th scope="col" className="cell-right">
+                  Action
+                </th>
               </tr>
             </thead>
-
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="7" style={styles.emptyState}>
-                    Loading attempts...
+                  <td colSpan={8} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
+                    Loading exam sessions...
                   </td>
                 </tr>
               ) : filteredAttempts.length > 0 ? (
-                filteredAttempts.map(a => (
-                  <tr key={a.id} style={styles.row}>
-                    <td style={styles.td}>
-                      <span style={styles.studentId}>{a.user_id}</span>
+                filteredAttempts.map((a) => (
+                  <tr key={a.id}>
+                    <th scope="row">
+                      <div style={{ display: "flex", flexDirection: "column" }}>
+                        <span>{a.user_id || "Unknown"}</span>
+                        <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)", fontWeight: 500 }}>
+                          Session #{a.id}
+                        </span>
+                      </div>
+                    </th>
+                    <td data-label="Exam">
+                      <span className="mono" style={{ fontSize: "0.8125rem" }}>
+                        {a.exam_id}
+                      </span>
                     </td>
-                    <td style={styles.td}>{a.exam_id}</td>
-                    <td style={styles.td}>
-                      {new Date(a.started_at).toLocaleString('en-US', {
-                        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-                      })}
+                    <td data-label="Score">
+                      {a.submission ? (
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {a.submission.score}/{a.submission.total_questions}{" "}
+                          <span style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                            ({a.submission.percentage}%)
+                          </span>
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--text-muted)" }}>—</span>
+                      )}
                     </td>
-                    <td style={styles.td}>
+                    <td data-label="Started" style={{ whiteSpace: "nowrap" }}>
+                      {formatDateTime(a.started_at)}
+                    </td>
+                    <td data-label="Status">
                       <StatusBadge status={a.status} />
                     </td>
-                    <td style={styles.td}>
-                      <RiskScore score={a.cheating_score} />
+                    <td data-label="Risk Score">
+                      <RiskMeter score={a.cheating_score} />
                     </td>
-                    <td style={{...styles.td, maxWidth: 320, fontSize: 13, color: "#475569"}}>
-                      <div>{a.flag_reason || "—"}</div>
+                    <td data-label="Summary" style={{ maxWidth: 300 }}>
+                      <div style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
+                        {a.flag_reason || "—"}
+                      </div>
                       {a.event_count > 0 && (
-                        <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>
-                          {a.event_count} event{a.event_count === 1 ? "" : "s"} recorded
+                        <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: 2 }}>
+                          {a.event_count} event{a.event_count === 1 ? "" : "s"} logged
                         </div>
                       )}
                     </td>
-                    <td style={{...styles.td, textAlign: 'right'}}>
+                    <td data-label="Action" className="cell-right">
                       <button
-                        style={styles.viewBtn}
+                        type="button"
+                        className="btn btn--secondary btn--sm"
                         onClick={() => navigate(`/admin/attempt/${a.id}`)}
                       >
-                        Review Log
+                        Inspect
                       </button>
                     </td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan="7" style={styles.emptyState}>
-                    No attempts found matching your filters.
+                  <td colSpan={8} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
+                    {attempts.length === 0
+                      ? "No exam sessions have been recorded yet."
+                      : "No sessions match your current filter or search query."}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+          </>
+        )}
       </main>
     </div>
   );
 }
-
-/* ================= COMPONENTS ================= */
-
-// UPDATED: Cleaner, tighter layout with left-border accent
-const StatCard = ({ label, value, accentColor, trend, trendColor, trendBg }) => (
-  <div style={{...styles.statCard, borderLeft: `4px solid ${accentColor}`}}>
-    <div style={styles.statHeader}>
-      <p style={styles.statLabel}>{label}</p>
-      <span style={{
-        ...styles.trendBadge, 
-        color: trendColor, 
-        background: trendBg
-      }}>
-        {trend}
-      </span>
-    </div>
-    <h3 style={styles.statValue}>{value}</h3>
-  </div>
-);
-
-const StatusBadge = ({ status }) => {
-  const config = {
-    COMPLETED: { bg: "#f0fdf4", color: "#166534" },
-    ONGOING:   { bg: "#eff6ff", color: "#1e40af" },
-    FLAGGED:   { bg: "#fffbeb", color: "#92400e" },
-    TERMINATED:{ bg: "#fef2f2", color: "#991b1b" }
-  };
-  const style = config[status] || config.COMPLETED;
-
-  return (
-    <span style={{...styles.badge, background: style.bg, color: style.color}}>
-      {status}
-    </span>
-  );
-};
-
-const RiskScore = ({ score }) => {
-  let color = "#10b981"; // Green
-  let width = "10%";
-  
-  if (score >= 5) { color = "#f59e0b"; width = "35%"; } // Warning
-  if (score >= 8) { color = "#ea580c"; width = "60%"; } // Flagged
-  if (score >= 15) { color = "#ef4444"; width = "100%"; } // Terminated
-
-  return (
-    <div style={styles.riskWrapper}>
-      <div style={styles.riskTrack}>
-        <div style={{...styles.riskFill, width: width, background: color}} />
-      </div>
-      <span style={{...styles.riskText, color: color}}>{score} pts</span>
-    </div>
-  );
-}
-
-/* ================= STYLES (Inter Font) ================= */
-
-const styles = {
-  page: {
-    minHeight: "100vh",
-    background: "#f8fafc", // Slightly cooler gray
-    fontFamily: "'Inter', sans-serif",
-    color: "#0f172a"
-  },
-  
-  /* HEADER */
-  header: {
-    background: "white",
-    height: 64, // Slightly shorter header
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    padding: "0 32px",
-    borderBottom: "1px solid #e2e8f0",
-    position: "sticky",
-    top: 0,
-    zIndex: 100
-  },
-  brand: { display: "flex", alignItems: "center", gap: 12 },
-  
-  profileWrapper: {
-    position: 'relative',
-    height: '100%',
-    display: 'flex',
-    alignItems: 'center',
-    cursor: 'pointer'
-  },
-  profile: {
-    display: "flex",
-    alignItems: "center",
-    gap: 12
-  },
-  dropdownMenu: {
-    position: 'absolute',
-    top: '90%', 
-    right: 0,
-    background: 'white',
-    borderRadius: 8,
-    border: '1px solid #e2e8f0',
-    boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05)',
-    padding: 6,
-    width: 140,
-    zIndex: 200,
-    animation: 'fadeIn 0.2s ease-out'
-  },
-  logoutBtn: {
-    width: '100%',
-    textAlign: 'left',
-    padding: '8px 12px',
-    background: 'transparent',
-    border: 'none',
-    color: '#ef4444', 
-    fontSize: 13,
-    fontWeight: 600,
-    borderRadius: 6,
-    cursor: 'pointer',
-    transition: 'background 0.2s'
-  },
-
-  adminBadge: { fontSize: 11, fontWeight: 700, color: "#64748b", background: "#f1f5f9", padding: "4px 8px", borderRadius: 4, textTransform: 'uppercase', letterSpacing: '0.5px' },
-  avatar: { width: 32, height: 32, background: "#334155", borderRadius: "50%", color: "white", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700 },
-  
-  /* CONTAINER */
-  container: {
-    maxWidth: 1200,
-    margin: "0 auto",
-    padding: "32px 20px"
-  },
-
-  /* STATS GRID */
-  statsGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-    gap: 20,
-    marginBottom: 32
-  },
-  // UPDATED CARD STYLES
-  statCard: {
-    background: "white",
-    borderRadius: 12,
-    padding: "20px 24px",
-    boxShadow: "0 1px 3px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.06)",
-    display: "flex",
-    flexDirection: "column",
-    gap: 12, // Tighter spacing between label and value
-    transition: "transform 0.2s, box-shadow 0.2s",
-    cursor: "default"
-  },
-  statHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center"
-  },
-  statLabel: { 
-    fontSize: 13, 
-    fontWeight: 600, 
-    color: "#64748b", 
-    margin: 0,
-    textTransform: 'uppercase',
-    letterSpacing: '0.5px'
-  },
-  trendBadge: { 
-    fontSize: 11, 
-    fontWeight: 700,
-    padding: '2px 8px',
-    borderRadius: 99
-  },
-  statValue: { 
-    fontSize: 30, 
-    fontWeight: 700, 
-    margin: 0,
-    color: "#0f172a",
-    lineHeight: 1
-  },
-
-  /* CONTROLS */
-  controls: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 24,
-    flexWrap: "wrap",
-    gap: 16
-  },
-  tabs: {
-    background: "#e2e8f0",
-    padding: 3,
-    borderRadius: 8,
-    display: "flex",
-    gap: 2
-  },
-  tabBtn: {
-    padding: "6px 14px",
-    borderRadius: 6,
-    border: "none",
-    background: "transparent",
-    color: "#64748b",
-    fontSize: 13,
-    fontWeight: 600,
-    cursor: "pointer",
-    transition: "all 0.2s"
-  },
-  tabBtnActive: {
-    background: "white",
-    color: "#0f172a",
-    boxShadow: "0 1px 2px rgba(0,0,0,0.05)"
-  },
-  searchWrapper: {
-    position: "relative",
-    width: 260
-  },
-  searchInput: {
-    width: "100%",
-    padding: "8px 12px", 
-    borderRadius: 8,
-    border: "1px solid #cbd5e1",
-    outline: "none",
-    fontSize: 13,
-    transition: "border-color 0.2s, box-shadow 0.2s"
-  },
-
-  /* TABLE */
-  tableCard: {
-    background: "white",
-    borderRadius: 12,
-    boxShadow: "0 1px 3px rgba(0,0,0,0.1)",
-    border: "1px solid #e2e8f0",
-    overflow: "hidden"
-  },
-  table: { width: "100%", borderCollapse: "collapse" },
-  th: {
-    textAlign: "left",
-    padding: "14px 24px",
-    fontSize: 11,
-    fontWeight: 700,
-    color: "#64748b",
-    textTransform: "uppercase",
-    letterSpacing: "0.5px",
-    borderBottom: "1px solid #e2e8f0",
-    background: "#f8fafc"
-  },
-  row: { borderBottom: "1px solid #f1f5f9", transition: "background 0.1s" },
-  td: { padding: "14px 24px", fontSize: 13, color: "#334155" },
-  
-  studentId: { fontFamily: "monospace", fontWeight: 600, color: "#0f172a" },
-  badge: {
-    padding: "2px 8px",
-    borderRadius: 6,
-    fontSize: 11,
-    fontWeight: 700,
-    display: "inline-flex",
-    alignItems: "center"
-  },
-  
-  /* RISK SCORE COMPONENT */
-  riskWrapper: { display: "flex", alignItems: "center", gap: 10 },
-  riskTrack: { width: 50, height: 6, background: "#f1f5f9", borderRadius: 99, overflow: "hidden" },
-  riskFill: { height: "100%", borderRadius: 99 },
-  riskText: { fontSize: 12, fontWeight: 600 },
-
-  viewBtn: {
-    background: "white",
-    border: "1px solid #e2e8f0",
-    padding: "6px 10px",
-    borderRadius: 6,
-    fontSize: 12,
-    fontWeight: 600,
-    color: "#475569",
-    cursor: "pointer",
-    transition: "all 0.2s"
-  },
-  emptyState: { padding: 40, textAlign: "center", color: "#94a3b8", fontSize: 14 }
-};
-
-export default AdminDashboard;

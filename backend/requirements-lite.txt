@@ -1,0 +1,10 @@
+# Lightweight requirements for 512MB Render Starter / Free tiers or CI tests
+# Uses OpenCV Haar Cascade face detection & histogram identity fallback without TensorFlow/PyTorch
+Flask==3.1.2
+flask-cors==6.0.2
+gunicorn==23.0.0
+python-dotenv==1.1.0
+Werkzeug==3.1.3
+psycopg2-binary==2.9.10
+numpy>=1.26.4,<2.3
+opencv-python-headless==4.11.0.86

@@ -1,6 +1,7 @@
 from flask import Blueprint, jsonify, request
 
 from db.attempts import get_attempt_owner
+from routes import api_error
 from schemas import decode_base64_image, parse_analyze_frame
 from services.auth_service import require_auth, user_owns_attempt
 from services.proctoring_service import process_frame
@@ -17,9 +18,27 @@ def analyze_frame():
 
     owner = get_attempt_owner(payload.attempt_id)
     if owner is None:
-        return jsonify({"error": {"code": "NOT_FOUND", "message": "Attempt not found"}}), 404
-    if not user_owns_attempt(owner["user_id"]):
-        return jsonify({"error": {"code": "FORBIDDEN", "message": "Access denied"}}), 403
+        return api_error(404, "NOT_FOUND", "Attempt not found")
+    if not user_owns_attempt(owner["user_id"], owner["account_id"]):
+        return api_error(403, "FORBIDDEN", "Access denied")
+
+    # Avoid wasting ML inference CPU on attempts that have already ended
+    if owner["status"] in ("TERMINATED", "COMPLETED"):
+        return jsonify({
+            "faces_detected": 0,
+            "direction": "NONE",
+            "gaze": "NONE",
+            "phone_detected": False,
+            "active_event": None,
+            "cheating_score": owner["cheating_score"],
+            "status": owner["status"],
+            "warning": None,
+            "termination_reason": (
+                "Exam session has already been terminated."
+                if owner["status"] == "TERMINATED"
+                else None
+            ),
+        })
 
     frame = decode_base64_image(payload.image)
     response = process_frame(payload.attempt_id, frame)

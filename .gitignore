@@ -3,28 +3,33 @@ __pycache__/
 **/__pycache__/
 *.pyc
 *.pyo
-.pytest_cache/
 venv/
 .venv/
 backend/venv/
-
-# Environment variables & secrets
-.env
-backend/.env
-frontend/.env
-*.env.local
+.pytest_cache/
 
 # Node / Frontend
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/.vercel/
+
+# Environment variables (keep .env.example tracked)
+.env
+.env.local
+backend/.env
+frontend/.env
+frontend/.env.local
+frontend/.env.production.local
+*.env.local
 
 # Archives & large model weights
 *.zip
 *.tar.gz
 *.pt
 
-# IDE / OS
+# IDE / Logs / OS artifacts
 .vscode/
+*.log
 .DS_Store
 Thumbs.db

@@ -148,11 +148,13 @@ def require_role(required_role):
     return decorator
 
 
-def user_owns_attempt(attempt_owner_user_id) -> bool:
-    """Allow if the current user is admin or owns the attempt."""
+def user_owns_attempt(attempt_owner_user_id, attempt_owner_account_id=None) -> bool:
+    """Allow if the current user is admin or owns the attempt (by account_id FK or legacy email)."""
     user = getattr(g, "current_user", None)
     if not user:
         return False
     if user.get("role") == "admin":
         return True
+    if attempt_owner_account_id is not None and user.get("id") is not None:
+        return str(attempt_owner_account_id) == str(user.get("id"))
     return str(attempt_owner_user_id) == str(user.get("email"))
