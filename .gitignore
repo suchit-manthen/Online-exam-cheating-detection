@@ -2,9 +2,26 @@
 backend/__pycache__/
 **/__pycache__/
 *.pyc
+*.pyo
 venv/
 .venv/
 backend/venv/
+.pytest_cache/
 
-# Environment variables
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vercel/
+
+# Environment variables (keep .env.example tracked)
+.env
+.env.local
 backend/.env
+frontend/.env
+frontend/.env.local
+frontend/.env.production.local
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
