@@ -1,13 +1,17 @@
-from flask import Blueprint, g, jsonify, request
+import time
+
+from flask import Blueprint, current_app, g, jsonify, request
 from psycopg2 import errors as pg_errors
 
-from db.users import create_user, get_user_by_email
+from config import Config
+from db.users import create_user, get_user_by_email, get_user_by_id
 from routes import api_error
 from schemas import parse_login, parse_register
 from services.auth_service import (
     create_access_token,
     hash_password,
     require_auth,
+    revoke_token,
     verify_password,
 )
 from services.rate_limiter import rate_limit
@@ -48,6 +52,56 @@ def login():
     return jsonify({
         "token": token,
         "user": {"id": user["id"], "email": user["email"], "role": user["role"]},
+    })
+
+
+@auth_bp.route("/logout", methods=["POST"])
+@require_auth
+@rate_limit(limit=30, window_seconds=60, scope="auth_logout")
+def logout():
+    claims = getattr(g, "token_claims", None) or {}
+    jti = claims.get("jti")
+    if jti:
+        revoke_token(jti, exp=claims.get("exp"))
+    return jsonify({"status": "logged_out"})
+
+
+@auth_bp.route("/refresh", methods=["POST"])
+@require_auth
+@rate_limit(limit=20, window_seconds=60, scope="auth_refresh")
+def refresh():
+    user = g.current_user
+    claims = getattr(g, "token_claims", None) or {}
+    user_id, email, role = user["id"], user["email"], user["role"]
+
+    now = int(time.time())
+    raw_auth_time = user.get("auth_time", claims.get("auth_time", claims.get("iat")))
+    try:
+        auth_time = (
+            int(raw_auth_time)
+            if raw_auth_time is not None and not isinstance(raw_auth_time, bool)
+            else now
+        )
+    except (TypeError, ValueError):
+        auth_time = now
+
+    max_session_hours = int(current_app.config.get("JWT_MAX_SESSION_HOURS", Config.JWT_MAX_SESSION_HOURS))
+    if max_session_hours > 0 and (now - auth_time) >= max_session_hours * 3600:
+        return api_error(401, "UNAUTHORIZED", "Session exceeded maximum lifetime. Please sign in again.")
+
+    if current_app.config.get("DATABASE_URL"):
+        try:
+            db_user = get_user_by_id(user_id)
+        except (ValueError, TypeError):
+            db_user = None
+        if not db_user:
+            return api_error(401, "UNAUTHORIZED", "User account is no longer active")
+        user_id, email, role = db_user["id"], db_user["email"], db_user["role"]
+
+    token = create_access_token(user_id, email, role, auth_time=auth_time)
+    return jsonify({
+        "token": token,
+        "user": {"id": user_id, "email": email, "role": role},
     })
 
 

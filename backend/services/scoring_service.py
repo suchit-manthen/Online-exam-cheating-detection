@@ -14,6 +14,9 @@ REPEAT_TERMINATION_RULES = {
     "FULLSCREEN_TERMINATED": 1,
 }
 
+# Server-side cumulative fullscreen exit limit (defeats client F5 refresh strike resets)
+FULLSCREEN_EXIT_STRIKE_LIMIT = 3
+
 
 def compute_warning_level(score, threshold=None):
     """Map a cumulative cheating score to a frontend warning banner level."""
@@ -39,6 +42,16 @@ def check_termination_reason(score, event_counts, threshold=None):
         if count >= max_count:
             label = event_type.replace("_", " ").title()
             reasons.append(f"Repeated {label} ({count}x)")
+
+    fullscreen_exits = (
+        event_counts.get("FULLSCREEN_EXIT_WARNING", 0)
+        + event_counts.get("FULLSCREEN_EXIT_REPEAT", 0)
+    )
+    if (
+        fullscreen_exits >= FULLSCREEN_EXIT_STRIKE_LIMIT
+        and event_counts.get("FULLSCREEN_TERMINATED", 0) < 1
+    ):
+        reasons.append(f"Repeated Fullscreen Exit ({fullscreen_exits}x)")
 
     if event_counts.get("FACE_MISMATCH", 0) >= 1:
         reasons.append("Repeated Identity Mismatch")

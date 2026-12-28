@@ -1,16 +1,25 @@
+import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { clearAuth, getUser } from "../utils/auth";
+import * as auth from "../utils/auth";
 import { LogOutIcon, ShieldCheckIcon } from "./Icons";
 
 export default function AppHeader({ sectionLabel = "Proctoring", brandTo = "/admin" }) {
   const navigate = useNavigate();
-  const user = getUser();
+  const [signingOut, setSigningOut] = useState(false);
+  const user = auth.getUser();
   const email = user?.email || "";
   const initials = email ? email.slice(0, 2).toUpperCase() : "SE";
 
-  const handleLogout = () => {
-    clearAuth();
-    navigate("/", { replace: true });
+  const handleLogout = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await auth.logoutUser();
+    } finally {
+      auth.clearAuth();
+      setSigningOut(false);
+      navigate("/", { replace: true });
+    }
   };
 
   return (
@@ -32,9 +41,14 @@ export default function AppHeader({ sectionLabel = "Proctoring", brandTo = "/adm
             <span>{email}</span>
           </div>
         )}
-        <button type="button" className="btn btn--secondary btn--sm" onClick={handleLogout}>
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          onClick={handleLogout}
+          disabled={signingOut}
+        >
           <LogOutIcon size={15} />
-          <span>Sign out</span>
+          <span>{signingOut ? "Signing out..." : "Sign out"}</span>
         </button>
       </div>
     </header>

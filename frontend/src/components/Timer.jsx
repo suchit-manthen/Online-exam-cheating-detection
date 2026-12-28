@@ -8,8 +8,30 @@ function formatClock(totalSeconds) {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-export default function Timer({ durationSeconds = 1800, paused = false, onExpire }) {
-  const [remaining, setRemaining] = useState(durationSeconds);
+function parseExpiresAtMs(expiresAt) {
+  if (!expiresAt) return null;
+  const parsed = new Date(expiresAt).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function computeRemainingSeconds(deadlineMs) {
+  return Math.max(0, Math.floor((deadlineMs - Date.now()) / 1000));
+}
+
+export default function Timer({
+  durationSeconds = 1800,
+  expiresAt = null,
+  paused = false,
+  onExpire,
+}) {
+  const deadlineMs = parseExpiresAtMs(expiresAt);
+
+  const initialRemaining =
+    deadlineMs !== null
+      ? computeRemainingSeconds(deadlineMs)
+      : Math.max(0, Math.floor(durationSeconds));
+  const [remaining, setRemaining] = useState(initialRemaining);
+  const remainingRef = useRef(initialRemaining);
   const onExpireRef = useRef(onExpire);
   const expiredRef = useRef(false);
 
@@ -18,24 +40,62 @@ export default function Timer({ durationSeconds = 1800, paused = false, onExpire
   }, [onExpire]);
 
   useEffect(() => {
-    if (paused) return;
+    remainingRef.current = remaining;
+  }, [remaining]);
 
-    const interval = setInterval(() => {
-      setRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
+  useEffect(() => {
+    if (paused) return undefined;
+
+    if (deadlineMs !== null) {
+      let intervalId = null;
+
+      const syncFromDeadline = () => {
+        const next = computeRemainingSeconds(deadlineMs);
+        remainingRef.current = next;
+        setRemaining(next);
+        if (next <= 0) {
+          if (intervalId !== null) {
+            clearInterval(intervalId);
+            intervalId = null;
+          }
           if (!expiredRef.current) {
             expiredRef.current = true;
             onExpireRef.current?.();
           }
-          return 0;
+        } else {
+          expiredRef.current = false;
         }
-        return prev - 1;
-      });
+      };
+
+      const immediateId = setTimeout(syncFromDeadline, 0);
+      intervalId = setInterval(syncFromDeadline, 1000);
+      document.addEventListener("visibilitychange", syncFromDeadline);
+
+      return () => {
+        clearTimeout(immediateId);
+        if (intervalId !== null) clearInterval(intervalId);
+        document.removeEventListener("visibilitychange", syncFromDeadline);
+      };
+    }
+
+    const interval = setInterval(() => {
+      const next = remainingRef.current - 1;
+      if (next <= 0) {
+        remainingRef.current = 0;
+        setRemaining(0);
+        clearInterval(interval);
+        if (!expiredRef.current) {
+          expiredRef.current = true;
+          onExpireRef.current?.();
+        }
+        return;
+      }
+      remainingRef.current = next;
+      setRemaining(next);
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [paused]);
+  }, [deadlineMs, paused]);
 
   const isCritical = remaining <= 60;
   const isWarning = !isCritical && remaining <= 300;

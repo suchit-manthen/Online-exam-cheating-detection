@@ -1,10 +1,8 @@
-from datetime import datetime, timedelta, timezone
-
-from flask import Blueprint, g, jsonify, request
+from datetime import UTC, datetime, timedelta
 
 from config import Config
 from db.attempts import (
-    create_attempt,
+    create_attempt_guarded,
     end_attempt,
     get_active_attempt_for_user,
     get_attempt_owner,
@@ -12,19 +10,32 @@ from db.attempts import (
     save_submission,
 )
 from db.events import log_event_and_evaluate
-from routes import api_error
+from flask import Blueprint, g, jsonify, request
 from schemas import parse_end_exam, parse_start_exam
+from services import proctoring_service
 from services.auth_service import require_auth, user_owns_attempt
 from services.exam_service import (
+    exam_exists,
     get_exam_metadata,
     get_exam_questions,
     grade_exam_answers,
     list_available_exams,
 )
-from services.proctoring_service import clear_attempt_state
 from services.rate_limiter import rate_limit
 
+from routes import api_error
+
 exam_bp = Blueprint("exam", __name__)
+
+
+def _parse_account_id(user):
+    raw_id = (user or {}).get("id")
+    if raw_id is None:
+        return None
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return None
 
 
 @exam_bp.route("/exams", methods=["GET"])
@@ -36,6 +47,10 @@ def list_exams():
 @exam_bp.route("/exams/<exam_id>/questions", methods=["GET"])
 @require_auth
 def exam_questions(exam_id):
+    meta = get_exam_metadata(exam_id)
+    if meta is None:
+        return api_error(404, "EXAM_NOT_FOUND", f"Exam '{exam_id}' not found")
+
     role = (g.current_user or {}).get("role")
     attempt_id_raw = request.args.get("attempt_id")
 
@@ -52,6 +67,12 @@ def exam_questions(exam_id):
             return api_error(404, "NOT_FOUND", "Attempt not found")
         if not user_owns_attempt(owner["user_id"], owner["account_id"]):
             return api_error(403, "FORBIDDEN", "Access denied")
+        if owner["exam_id"] != exam_id:
+            return api_error(
+                403,
+                "EXAM_MISMATCH",
+                "This attempt does not belong to the requested exam",
+            )
         if owner["status"] != "ONGOING":
             return api_error(409, "CONFLICT", "Cannot load questions for a closed exam attempt")
         if Config.ENABLE_FACE_IDENTITY and not owner["face_registered"]:
@@ -61,10 +82,13 @@ def exam_questions(exam_id):
                 "Complete identity verification before accessing exam questions.",
             )
 
-    meta = get_exam_metadata(exam_id)
+    questions = get_exam_questions(exam_id, include_answers=False)
+    if questions is None:
+        return api_error(404, "EXAM_NOT_FOUND", f"Exam '{exam_id}' not found")
+
     return jsonify({
         **meta,
-        "questions": get_exam_questions(exam_id, include_answers=False),
+        "questions": questions,
     })
 
 
@@ -72,18 +96,27 @@ def exam_questions(exam_id):
 @require_auth
 def active_attempt():
     student_id = g.current_user["email"]
-    account_id = int(g.current_user["id"]) if g.current_user.get("id") is not None else None
+    account_id = _parse_account_id(g.current_user)
     active = get_active_attempt_for_user(student_id, account_id=account_id)
     if not active:
         return jsonify({"active_attempt": None})
 
     meta = get_exam_metadata(active["exam_id"])
+    if meta is None:
+        meta = {
+            "exam_id": active["exam_id"],
+            "title": active["exam_id"],
+            "description": "",
+            "duration_seconds": 1800,
+            "is_active": False,
+            "question_count": 0,
+        }
     duration_seconds = int(meta["duration_seconds"])
     started_at = active["started_at"]
     if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
+        started_at = started_at.replace(tzinfo=UTC)
     expires_at = started_at + timedelta(seconds=duration_seconds)
-    remaining_seconds = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+    remaining_seconds = max(0, int((expires_at - datetime.now(UTC)).total_seconds()))
 
     return jsonify({
         "active_attempt": {
@@ -126,14 +159,54 @@ def save_attempt_draft_answers(attempt_id):
 @rate_limit(limit=20, window_seconds=60, scope="start_exam")
 def start_exam():
     payload = parse_start_exam(request.get_json(silent=True))
-    student_id = g.current_user["email"]
-    account_id = int(g.current_user["id"]) if g.current_user.get("id") is not None else None
-    record = create_attempt(student_id, payload.exam_id, account_id=account_id, return_record=True)
+    if not exam_exists(payload.exam_id, require_active=True):
+        return api_error(
+            404,
+            "EXAM_NOT_FOUND",
+            f"Exam '{payload.exam_id}' not found or is currently inactive",
+        )
+
     meta = get_exam_metadata(payload.exam_id)
+    if meta is None:
+        return api_error(404, "EXAM_NOT_FOUND", f"Exam '{payload.exam_id}' not found")
+
+    student_id = g.current_user["email"]
+    account_id = _parse_account_id(g.current_user)
+    max_attempts = int(getattr(Config, "MAX_ATTEMPTS_PER_EXAM", 5))
+    record = create_attempt_guarded(
+        student_id,
+        payload.exam_id,
+        account_id=account_id,
+        max_attempts=max_attempts,
+    )
+
+    if not record["created"]:
+        err_code = record["error"]
+        if err_code == "EXAM_LOCKED":
+            return api_error(
+                403,
+                "EXAM_LOCKED",
+                "Your previous attempt was terminated. Contact an administrator.",
+            )
+        if err_code == "ACTIVE_ATTEMPT_EXISTS":
+            return jsonify({
+                "error": {
+                    "code": "ACTIVE_ATTEMPT_EXISTS",
+                    "message": "An active attempt already exists for this exam.",
+                    "attempt_id": record["attempt_id"],
+                    "request_id": getattr(g, "request_id", None),
+                },
+                "attempt_id": record["attempt_id"],
+            }), 409
+        return api_error(
+            403,
+            "ATTEMPT_LIMIT_REACHED",
+            f"Maximum attempt limit ({max_attempts}) reached for this exam.",
+        )
 
     started_at = record["started_at"]
     if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
+        started_at = started_at.replace(tzinfo=UTC)
     duration_seconds = int(meta["duration_seconds"])
     expires_at = started_at + timedelta(seconds=duration_seconds)
 
@@ -162,29 +235,100 @@ def end_exam():
     flag_reason = None
 
     if owner["status"] == "ONGOING":
-        meta = get_exam_metadata(owner["exam_id"])
-        duration_seconds = int(meta["duration_seconds"])
-        started_at = owner["started_at"]
-        if started_at is not None:
-            if started_at.tzinfo is None:
-                started_at = started_at.replace(tzinfo=timezone.utc)
-            elapsed_seconds = (datetime.now(timezone.utc) - started_at).total_seconds()
-            if elapsed_seconds > duration_seconds + Config.EXAM_DEADLINE_GRACE_SECONDS:
-                log_event_and_evaluate("TIME_LIMIT_EXCEEDED", payload.attempt_id)
-                force_flag = True
-                flag_reason = "Flagged: Late submission past server deadline"
+        flush_fn = getattr(proctoring_service, "flush_pending_frames", None)
+        if callable(flush_fn):
+            flush_fn(payload.attempt_id)
+            owner = get_attempt_owner(payload.attempt_id) or owner
 
-        if Config.ENABLE_FACE_ANALYSIS and owner["frames_analyzed"] == 0:
-            force_flag = True
-            flag_reason = flag_reason or "Flagged: No webcam telemetry received during session"
+        if owner["status"] == "ONGOING":
+            meta = get_exam_metadata(owner["exam_id"])
+            duration_seconds = int(meta["duration_seconds"]) if meta else 1800
+            started_at = owner["started_at"]
+            elapsed_seconds = 0.0
+            if started_at is not None:
+                if started_at.tzinfo is None:
+                    started_at = started_at.replace(tzinfo=UTC)
+                elapsed_seconds = max(0.0, (datetime.now(UTC) - started_at).total_seconds())
+                if elapsed_seconds > duration_seconds + Config.EXAM_DEADLINE_GRACE_SECONDS:
+                    log_event_and_evaluate("TIME_LIMIT_EXCEEDED", payload.attempt_id)
+                    force_flag = True
+                    flag_reason = "Flagged: Late submission past server deadline"
 
-        exam_result = grade_exam_answers(owner["exam_id"], payload.answers)
-        save_submission(
-            payload.attempt_id,
-            payload.answers,
-            exam_result["correct"],
-            exam_result["total"],
-        )
+            if Config.ENABLE_FACE_ANALYSIS:
+                frames_analyzed = owner["frames_analyzed"]
+                sec_per_frame = float(getattr(Config, "MIN_FRAME_COVERAGE_SECONDS_PER_FRAME", 15.0) or 15.0)
+                min_expected = max(2, int(elapsed_seconds / sec_per_frame)) if elapsed_seconds >= 30 else 1
+                telemetry_flagged = False
+
+                if frames_analyzed == 0:
+                    if elapsed_seconds >= 30:
+                        log_event_and_evaluate(
+                            "LOW_TELEMETRY_COVERAGE",
+                            payload.attempt_id,
+                            details={
+                                "frames_analyzed": 0,
+                                "expected_min": min_expected,
+                                "elapsed_seconds": round(elapsed_seconds, 1),
+                            },
+                        )
+                        telemetry_flagged = True
+                    force_flag = True
+                    no_cam_msg = "No webcam telemetry received during session"
+                    flag_reason = f"{flag_reason}; {no_cam_msg}" if flag_reason else f"Flagged: {no_cam_msg}"
+                elif elapsed_seconds >= 30 and frames_analyzed < min_expected:
+                    log_event_and_evaluate(
+                        "LOW_TELEMETRY_COVERAGE",
+                        payload.attempt_id,
+                        details={
+                            "frames_analyzed": frames_analyzed,
+                            "expected_min": min_expected,
+                            "elapsed_seconds": round(elapsed_seconds, 1),
+                        },
+                    )
+                    telemetry_flagged = True
+                    force_flag = True
+                    cov_msg = f"Insufficient webcam telemetry coverage ({frames_analyzed}/{min_expected} frames)"
+                    flag_reason = f"{flag_reason}; {cov_msg}" if flag_reason else f"Flagged: {cov_msg}"
+
+                if elapsed_seconds >= 30 and not telemetry_flagged:
+                    worst_gap = float(owner.get("max_frame_gap_seconds") or 0.0)
+                    last_frame_at = owner.get("last_frame_at")
+                    if last_frame_at is not None:
+                        if last_frame_at.tzinfo is None:
+                            last_frame_at = last_frame_at.replace(tzinfo=UTC)
+                        tail_gap = max(0.0, (datetime.now(UTC) - last_frame_at).total_seconds())
+                        worst_gap = max(worst_gap, tail_gap)
+                    max_allowed_gap = float(getattr(Config, "MAX_TELEMETRY_GAP_SECONDS", 90.0))
+                    if worst_gap >= max_allowed_gap:
+                        log_event_and_evaluate(
+                            "LOW_TELEMETRY_COVERAGE",
+                            payload.attempt_id,
+                            details={
+                                "max_gap_seconds": round(worst_gap, 1),
+                                "max_allowed_gap_seconds": max_allowed_gap,
+                                "frames_analyzed": frames_analyzed,
+                            },
+                        )
+                        force_flag = True
+                        gap_msg = (
+                            f"Webcam telemetry blackout gap ({int(worst_gap)}s exceeded "
+                            f"{int(max_allowed_gap)}s limit)"
+                        )
+                        flag_reason = f"{flag_reason}; {gap_msg}" if flag_reason else f"Flagged: {gap_msg}"
+
+            try:
+                exam_result = grade_exam_answers(owner["exam_id"], payload.answers)
+            except LookupError:
+                exam_result = {"correct": 0, "answered": 0, "total": 0, "percentage": 0.0}
+
+            saved = save_submission(
+                payload.attempt_id,
+                payload.answers,
+                exam_result["correct"],
+                exam_result["total"],
+            )
+            if not saved:
+                exam_result = None
 
     result = end_attempt(
         payload.attempt_id,
@@ -194,7 +338,7 @@ def end_exam():
     if result is None:
         return api_error(404, "NOT_FOUND", "Attempt not found")
 
-    clear_attempt_state(payload.attempt_id)
+    proctoring_service.clear_attempt_state(payload.attempt_id)
     if exam_result is not None:
         result["exam_result"] = exam_result
     return jsonify(result)

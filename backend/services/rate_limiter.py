@@ -25,10 +25,12 @@ class SlidingWindowRateLimiter:
         cutoff = now - window_seconds
 
         with self._lock:
-            if len(self._buckets) > self._max_buckets:
+            if len(self._buckets) >= self._max_buckets and key not in self._buckets:
                 stale_keys = [k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff]
                 for k in stale_keys:
                     self._buckets.pop(k, None)
+                while len(self._buckets) >= self._max_buckets:
+                    self._buckets.pop(next(iter(self._buckets)), None)
 
             dq = self._buckets.get(key)
             if dq is None:

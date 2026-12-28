@@ -3,8 +3,6 @@ import os
 import uuid
 import warnings
 
-warnings.simplefilter("ignore", FutureWarning)
-
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -21,6 +19,8 @@ from routes.frontend_events import frontend_bp
 from routes.proctoring import proctoring_bp
 from schemas import ValidationError
 from services.proctoring_service import get_ml_capabilities, get_store_stats
+
+warnings.simplefilter("ignore", FutureWarning)
 
 
 def _configure_logging(level_name):
@@ -99,7 +99,7 @@ def create_app(config_class=Config):
                 "origins": app.config["CORS_ORIGINS"],
                 "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                 "allow_headers": ["Content-Type", "Authorization", "X-Request-ID"],
-                "expose_headers": ["X-Request-ID", "Retry-After"],
+                "expose_headers": ["X-Request-ID", "Retry-After", "X-Total-Count"],
                 "max_age": 600,
             }
         },
@@ -117,7 +117,10 @@ def create_app(config_class=Config):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
 
-        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam")):
+        if app.config.get("IS_PRODUCTION"):
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam", "/attempts")):
             response.headers["Cache-Control"] = "no-store"
 
         return response
@@ -174,9 +177,11 @@ def create_app(config_class=Config):
     return app
 
 
-app = create_app()
+app = None if os.environ.get("SKIP_APP_FACTORY_ON_IMPORT") == "1" else create_app()
 
 if __name__ == "__main__":
+    if app is None:
+        app = create_app()
     port = int(os.environ.get("PORT", "5000"))
     host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
     app.run(host=host, port=port, debug=app.config["DEBUG"])

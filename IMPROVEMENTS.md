@@ -1,71 +1,66 @@
 # Project Improvements Summary
 
-This document summarizes the engineering, UI/UX, security, performance, and DevOps improvements implemented across the **SecureExam** platform.
+This document summarizes the architecture, security, AI/computer-vision, frontend UX, and DevOps/CI improvements implemented across the **SecureExam** platform.
 
 ---
 
-## 1. Frontend & UI/UX Overhaul
+## 1. Backend Core, Security & Distributed State
 
-### Design System & Visual Polish
-- Replaced ~1,800 lines of duplicated inline JS style objects with a unified token-based design system in `frontend/src/index.css` (imported in `frontend/src/main.jsx`).
-- Adopted a clean, enterprise institutional palette (neutral slate canvas, crisp white surfaces, authoritative cobalt primary accent `#1d4ed8`, semantic status colors) with `Inter` and `JetBrains Mono` (`tabular-nums` for clocks, session IDs, and scores).
-- Replaced raw Unicode emojis with a consistent, accessible inline SVG icon library (`frontend/src/components/Icons.jsx`).
-- Updated `frontend/index.html` with a custom brand SVG favicon (`frontend/public/favicon.svg`), descriptive metadata, and per-page dynamic `document.title` updates.
-
-### Page-by-Page Improvements
-- **Login (`frontend/src/pages/Login.jsx`)**:
-  - Wrapped inputs in a semantic `<form>` with explicit `<label htmlFor>`, `autocomplete`, `autocorrect="off"`, accessible password visibility toggle (`aria-pressed`), and `role="alert"` error banners.
-  - Fixed the Student/Administrator role switcher to reset registration mode when switching to Administrator.
-  - Added one-click "Use demo" credential autofill helper for local/staging evaluation.
-  - Responsive two-column layout that cleanly stacks on mobile and tablet.
-- **Identity Verification (`frontend/src/pages/FaceVerify.jsx`)**:
-  - Added React StrictMode duplicate-session guard so refreshing or mounting does not leak duplicate `ONGOING` attempts.
-  - Added explicit webcam permission error state (`onUserMediaError`) and session retry action.
-  - Displays live exam metadata (title, question count, duration) returned by `/start-exam` alongside a pre-flight checklist.
-  - Triggers fullscreen only *after* `/capture-face` succeeds so verification failures never trap users in fullscreen.
-- **Exam Workspace (`frontend/src/pages/Exam.jsx`, `Timer.jsx`, `Webcam.jsx`, `ConfirmDialog.jsx`)**:
-  - Connected directly to `GET /exams/<exam_id>/questions` as the single source of truth with loading and retry states.
-  - Implemented a real formatted `MM:SS` countdown timer (`Timer.jsx`) with `< 5m` warning, `< 1m` critical styling, and automatic submission at `00:00`.
-  - Docked the live proctoring webcam cleanly into the right sidebar beneath the Question Navigator (eliminating the floating overlay collision on smaller viewports).
-  - Added accessible radio-group semantics (`<fieldset>`/`<legend>`), question progress bar, "Flag for review" bookmarking, and native `<dialog>` confirmation and fullscreen recovery modals.
-  - Displays server-graded results (`correct / total`, `percentage%`, final integrity status) on the submission confirmation view.
-- **Admin Dashboard (`frontend/src/pages/AdminDashboard.jsx`)**:
-  - Added shared `AppHeader` with keyboard/touch-accessible Sign Out (replacing the hover-only dropdown).
-  - Added Average Exam Score KPI card, Academic Score column, live filter counts, `<search>` landmark, and a functional **Flag Abandoned** button wired to `POST /admin/attempts/flag-abandoned`.
-  - Implemented container-query responsive tables (`@container (width < 680px)`) that transform into cleanly labeled stacked cards on narrow screens.
-- **Attempt Details (`frontend/src/pages/AttemptDetails.jsx`)**:
-  - Added direct `/admin` back navigation (works when opening `/admin/attempt/:id` directly).
-  - Displays Academic Score, Integrity Risk, Face Verification status, Session Window, summary reason banner, event-type chips, and a responsive chronological timeline table.
-
-### Routing & API Integration
-- Centralized all HTTP calls in `frontend/src/config/api.js` (`apiRequest`, `ApiError`, trailing-slash normalization on `VITE_API_URL`, automatic 401 session cleanup).
-- Added role-aware `<ProtectedRoute>` (`frontend/src/components/ProtectedRoute.jsx`) and catch-all route fallback in `frontend/src/App.jsx`.
-- Removed unused `axios` and `firebase` dependencies and deleted dead files (`frontend/src/components/Question.jsx`, `frontend/src/data/questions.js`).
+- **Production-Grade JWT Auth & Token Revocation (`backend/services/auth_service.py`, `backend/routes/auth.py`)**:
+  - Integrated `PyJWT` (`HS256`) with `jti`, `iss`, `iat`, and `exp` validation, plus `POST /auth/logout` (revoking `jti` in PostgreSQL `revoked_tokens` and `StateStore`/Redis) and `POST /auth/refresh`.
+  - Enforced fail-fast startup validation in `backend/config.py`: production deployments raise `RuntimeError` if `JWT_SECRET_KEY` is missing or shorter than 32 characters.
+  - Enforced minimum 8-character passwords on student registration (`parse_register`) while maintaining login compatibility.
+- **Redis Distributed State & Rate Limiting (`backend/services/state_store.py`, `backend/services/rate_limiter.py`)**:
+  - Fixed the `cooldown_seconds <= 0` lockout bug in `RedisStateStore.try_acquire_cooldown`, added `reset_cooldown()`, and wired `RedisSlidingWindowRateLimiter` for multi-worker Gunicorn scaling (`GUNICORN_WORKERS=2+`) with automatic `InMemoryStateStore` fallback.
+- **Database Schema & Fork-Safe Pooling (`backend/db/schema.sql`, `backend/db/connection.py`, `backend/db/migrate.py`)**:
+  - Added PID tracking (`_pool_pid`) in `connection.py` so Gunicorn worker forks never share parent `psycopg2` sockets.
+  - Added idempotent audit columns on `exam_attempts` (`flag_reason`, `liveness_verified`, `reviewed_by`, `review_note`, `reviewed_at`), `revoked_tokens` table, `questions(exam_id)` foreign key, and `ON CONFLICT DO NOTHING` on `event_weights` (preserving custom weights across restarts).
+- **Non-Expiring S3/R2 Evidence Storage (`backend/services/storage_service.py`)**:
+  - Stored canonical `s3key:<key>` references in PostgreSQL for private S3/Cloudflare R2 buckets and resolved them to fresh 15-minute presigned URLs on admin read (`resolve_evidence_url`), eliminating broken 7-day expired evidence links.
 
 ---
 
-## 2. Backend & Database Improvements
+## 2. Anti-Cheat Exam Integrity & Admin Workflows
 
-- **Automatic Idempotent Schema Migration (`backend/db/migrate.py`)**: Executes `backend/db/schema.sql` safely on startup (`AUTO_INIT_SCHEMA=true`) or via CLI (`python -m db.migrate`).
-- **Resilient Connection Pool (`backend/db/connection.py`)**: Normalizes `postgres://` URLs to `postgresql://`, sets `connect_timeout=10`, detects closed sockets before query execution, and discards broken connections cleanly on operational errors.
-- **Rich Server-Side Exam Bank (`backend/services/exam_service.py`)**: Expanded `ai_exam_1` to 10 curated AI & CS questions with metadata (`title`, `description`, `duration_seconds`), added `GET /exams`, and hardened `grade_exam_answers()` against invalid inputs.
-- **Submission Visibility in Admin APIs (`backend/db/attempts.py`)**: Left-joined `submissions` into `list_attempts()` and `get_attempt_details()`, standardized ISO-8601 timestamps, and exposed `face_registered`.
-- **Consistent API Errors & Guards (`backend/routes/*`)**: Added shared `api_error()` with `request_id`, enforced `ONGOING`-only check (`409`) and rate limits on `/capture-face`, added rate limiting on `/start-exam`, and short-circuited `/analyze-frame` on closed attempts.
-
----
-
-## 3. Security Improvements
-
-- **Reverse Proxy Support (`ProxyFix`)**: Configured `TRUST_PROXY_COUNT` in `backend/app.py` so per-IP rate limiting works accurately behind Render's load balancer.
-- **Production-Safe Demo Seeding**: `SEED_DEMO_USERS` automatically defaults to `false` when `ENVIRONMENT=production` or `RENDER=true`.
-- **CORS Hardening**: Normalized trailing slashes from `CORS_ORIGINS` and explicitly whitelisted methods, request headers, and exposed headers.
-- **HTTP Security Headers**: Added `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, and `Cache-Control: no-store` on sensitive endpoints (plus matching headers in `frontend/vercel.json` with `camera=(self)`).
+- **Closed Exam & Telemetry Bypasses (`backend/routes/exam.py`, `backend/services/scoring_service.py`)**:
+  - Removed silent fallback to `ai_exam_1` on unknown exam IDs, enforced cross-exam ownership checks (`403 EXAM_MISMATCH`), added `TERMINATED` retake locks (`403 EXAM_LOCKED`), duplicate active-session conflict detection (`409`), and `MAX_ATTEMPTS_PER_EXAM` (`5`).
+  - Closed the 1-frame webcam bypass by enforcing minimum frame density (`MIN_FRAME_COVERAGE_SECONDS_PER_FRAME=15`), logging `LOW_TELEMETRY_COVERAGE` and flagging under-monitored attempts.
+  - Enforced server-side cumulative fullscreen exit termination (`>= 3` exits) and blocked post-closure mutations on `COMPLETED`, `TERMINATED`, and `FLAGGED` attempts.
+- **Full Exam CRUD, Paginated Admin API & Proctor Review (`backend/routes/admin.py`, `backend/services/exam_service.py`, `backend/db/attempts.py`)**:
+  - Added `GET /admin/exams/<id>`, `PUT /admin/exams/<id>` (with `409 ONGOING_ATTEMPTS` safety check), and soft-archive `DELETE /admin/exams/<id>`.
+  - Added server-side pagination and filtering (`?limit=&offset=&status=&search=`) with `X-Total-Count` exposed over CORS, formula-injection-safe CSV export, and `POST /admin/attempts/<id>/review` for audited proctor overrides.
 
 ---
 
-## 4. Performance & Deployment Readiness
+## 3. AI & Computer Vision Proctoring Overhaul
 
-- **Lazy ML Model Loading**: Deferred initialization of MediaPipe, YOLOv11, and DeepFace until first inference under thread locks, reducing backend cold-start time to under 1 second and ensuring `/health` responds immediately.
-- **Graceful Lightweight Fallback**: Utilized the existing OpenCV Haar Cascade (`haarcascade_frontalface_default.xml`) and histogram embedding fallback when optional ML libraries are disabled or uninstalled.
-- **Webcam Capture Throttling**: Reduced client snapshot cadence from `500ms` to `1500ms` with `480×360` JPEG compression, lowering server CPU load by ~3× and preventing rate-limit collisions.
-- **Deployment Configs**: Created `frontend/vercel.json`, `render.yaml`, clean UTF-8 `backend/requirements.txt`, `backend/requirements-lite.txt`, and root/subproject `.env.example` templates.
+- **Honest Neural Biometrics (`backend/proctoring/face_auth.py`, `backend/routes/face_auth.py`)**:
+  - Removed the synthetic HSV color-histogram fallback, fixed OpenCV BGR input handling for `DeepFace.represent(Facenet512)`, supported optional OpenCV `FaceRecognizerSF` ONNX models, and reported `identity_tracking: "unavailable_lite_mode"` transparently when running lightweight builds.
+- **Multi-Frame Anti-Spoofing Liveness (`backend/proctoring/face.py`, `backend/routes/face_auth.py`)**:
+  - Added `compute_eye_aspect_ratio` and `check_enrollment_liveness` to reject static/replayed images via inter-frame MAD checks, Laplacian blur/sharpness checks, lighting/glare checks, and landmark micro-movement scoring.
+- **Parallel Per-Thread MediaPipe & Stabilized 3D Head Pitch (`backend/proctoring/face.py`)**:
+  - Replaced the global MediaPipe inference lock with `threading.local()` detector instances for lock-free multi-threaded throughput, and upgraded 3D head pitch estimation (`LOOKING_DOWN`) using `cv2.solvePnP` + direct rotation-matrix extraction (`cv2.Rodrigues` + `atan2`).
+- **Dynamic Proctoring Profiles & Batched Telemetry (`backend/config.py`, `backend/services/proctoring_service.py`, `backend/proctoring/phone.py`)**:
+  - Configurable `PROCTORING_PROFILE` (`relaxed` / `balanced` / `strict`, `PHONE_CONFIDENCE=0.45` in `balanced`), frame normalization before YOLO11 inference, fixed `FACE_MISMATCH` score reporting, and 15-second batched DB telemetry flushes (`flush_attempt_telemetry`).
+
+---
+
+## 4. Frontend Lockdown, Exam Builder & Proctor UX
+
+- **Student Exam Selector, Liveness Check-In & Lockdown (`FaceVerify.jsx`, `Exam.jsx`, `Timer.jsx`, `Webcam.jsx`, `monitor.js`)**:
+  - Dynamic active exam picker, 4-frame spaced liveness capture with real-time progress feedback, session crash-recovery & draft autosave, server `expiresAt` drift-free countdown timer, F5-proof fullscreen enforcement, right-click & DevTools shortcut/dimension blocking, `pagehide` keepalive telemetry, and mid-exam camera disconnect detection.
+  - Hidden demo credentials in production builds (`VITE_SHOW_DEMO_CREDENTIALS=false` by default) and fixed optional CDN ESM loading for client-side edge vision (`VITE_ENABLE_EDGE_VISION`).
+- **Admin Multi-Question Builder & Review Panel (`AdminDashboard.jsx`, `AttemptDetails.jsx`, `AppHeader.jsx`, `index.css`)**:
+  - Full multi-question create/edit/archive Exam Builder (2–6 options per question), server-paginated session table with telemetry coverage badges, interactive Proctor Review & Override decision card with reviewer audit trail, print-ready evidence lightbox, and server-side JWT revocation on Sign Out.
+
+---
+
+## 5. DevOps, Container Hardening & CI/CD
+
+- **Clean UTF-8 Packaging & Git Hygiene**:
+  - Rewrote `backend/requirements.txt` (replacing UTF-16LE BOM and GUI `opencv-python` with `opencv-python-headless>=4.10,<4.12`, constraining `numpy<2.0`, `protobuf<5.0`, and `tf-keras<2.20` for `mediapipe==0.10.18`), synced `backend/requirements-lite.txt` (`PyJWT`, `redis`, `boto3`) and `backend/requirements-dev.txt` (`pytest`, `pytest-cov`, `ruff`), and untracked the 5.4 MB `backend/yolo11n.pt` binary weight from Git.
+- **Hardened Containers & Security Headers**:
+  - Upgraded `backend/Dockerfile` to `python:3.12-slim` with non-root `USER appuser`, CPU-only PyTorch pre-install, GUI OpenCV removal + headless reinstall, writable ML cache dirs (`DEEPFACE_HOME`, `KERAS_HOME`, `TORCH_HOME`, `XDG_CACHE_HOME`), minimal headless runtime libs, `/health` `HEALTHCHECK`, `.dockerignore`, and Redis-aware `GUNICORN_WORKERS`/`GUNICORN_THREADS`.
+  - Upgraded `frontend/Dockerfile` (`node:22-alpine` + non-root `nginxinc/nginx-unprivileged:1.27-alpine` on port `8080`), `frontend/.dockerignore`, `frontend/nginx.conf`, and `frontend/vercel.json` with gzip compression, immutable `/assets/` caching, and strict security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, and `Strict-Transport-Security` on Vercel).
+- **Live Redis in Docker Compose & GitHub Actions CI**:
+  - Enabled health-checked `redis:7-alpine` in `docker-compose.yml` (loopback-bound ports, multi-worker backend, fail-fast-safe dev `JWT_SECRET_KEY` default, `3000:8080` frontend mapping, optional ML/S3 env passthrough) and `.github/workflows/ci.yml` with `permissions: contents: read`, `concurrency` cancellation, `postgres:16`, UTF-8 requirements verification, repo-root `ruff.toml` linting, DB migrations, single `pytest -v backend/tests/` execution, and frontend lint/test/build checks.

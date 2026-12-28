@@ -8,6 +8,7 @@ data-URI thumbnails that work cleanly on ephemeral container filesystems.
 import base64
 from datetime import datetime, timezone
 import logging
+from threading import Lock
 import uuid
 
 import cv2
@@ -54,6 +55,9 @@ class StorageService:
     def save_snapshot(self, attempt_id, event_type, frame) -> str | None:
         raise NotImplementedError
 
+    def resolve_evidence_url(self, stored_url: str | None, expires_in: int = 900) -> str | None:
+        return stored_url
+
 
 class DataUriThumbnailStorage(StorageService):
     """Zero-infra fallback storing compact WebP thumbnails inline (~8-12 KB each)."""
@@ -65,9 +69,15 @@ class DataUriThumbnailStorage(StorageService):
         mime, raw = rendered
         return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
+    def resolve_evidence_url(self, stored_url: str | None, expires_in: int = 900) -> str | None:
+        return stored_url
+
 
 class S3CompatibleStorage(StorageService):
     """Uploads evidence thumbnails to AWS S3 / Cloudflare R2 / Supabase Storage."""
+
+    S3_KEY_PREFIX = "s3key:"
+    DEFAULT_PRESIGN_SECONDS = 900  # 15 minutes
 
     def __init__(self, bucket, endpoint_url=None, region="auto", public_base_url=""):
         self.bucket = bucket
@@ -104,22 +114,57 @@ class S3CompatibleStorage(StorageService):
             )
             if self.public_base_url:
                 return f"{self.public_base_url}/{key}"
-            return client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": self.bucket, "Key": key},
-                ExpiresIn=60 * 60 * 24 * 7,
-            )
+            return f"{self.S3_KEY_PREFIX}{key}"
         except Exception as exc:
             logger.warning("S3 evidence upload failed (%s); falling back to data URI", exc)
             return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
+    def resolve_evidence_url(self, stored_url: str | None, expires_in: int = DEFAULT_PRESIGN_SECONDS) -> str | None:
+        if not stored_url or not isinstance(stored_url, str):
+            return stored_url
+        if not stored_url.startswith(self.S3_KEY_PREFIX):
+            return stored_url
+        key = stored_url[len(self.S3_KEY_PREFIX):].lstrip("/")
+        if not key:
+            return None
+        if self.public_base_url:
+            return f"{self.public_base_url}/{key}"
+        try:
+            client = self._get_client()
+            return client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=max(60, int(expires_in)),
+            )
+        except Exception as exc:
+            logger.warning("S3 evidence presign failed for key %r (%s)", key, exc)
+            return None
+
+
+_storage_lock = Lock()
+_storage_instance = None
+_storage_config_key = None
+
 
 def get_storage_service() -> StorageService:
-    if Config.S3_BUCKET:
-        return S3CompatibleStorage(
-            bucket=Config.S3_BUCKET,
-            endpoint_url=Config.S3_ENDPOINT_URL,
-            region=Config.S3_REGION,
-            public_base_url=Config.S3_PUBLIC_BASE_URL,
-        )
-    return DataUriThumbnailStorage()
+    global _storage_instance, _storage_config_key
+    config_key = (
+        Config.S3_BUCKET,
+        Config.S3_ENDPOINT_URL,
+        Config.S3_REGION,
+        Config.S3_PUBLIC_BASE_URL,
+    )
+    with _storage_lock:
+        if _storage_instance is not None and _storage_config_key == config_key:
+            return _storage_instance
+        if Config.S3_BUCKET:
+            _storage_instance = S3CompatibleStorage(
+                bucket=Config.S3_BUCKET,
+                endpoint_url=Config.S3_ENDPOINT_URL,
+                region=Config.S3_REGION,
+                public_base_url=Config.S3_PUBLIC_BASE_URL,
+            )
+        else:
+            _storage_instance = DataUriThumbnailStorage()
+        _storage_config_key = config_key
+        return _storage_instance

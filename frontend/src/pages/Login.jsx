@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiRequest } from "../config/api";
-import { getToken, getUser, setAuth } from "../utils/auth";
+import { clearAuth, getToken, getUser, isTokenExpired, setAuth } from "../utils/auth";
 import {
   AlertTriangleIcon,
   EyeIcon,
@@ -13,6 +13,8 @@ import {
 
 export default function Login() {
   const navigate = useNavigate();
+  const emailInputRef = useRef(null);
+  const passwordInputRef = useRef(null);
 
   const [role, setRole] = useState("student");
   const [mode, setMode] = useState("login"); // "login" | "register"
@@ -26,12 +28,16 @@ export default function Login() {
     document.title = mode === "register" ? "Create Account | SecureExam" : "Sign In | SecureExam";
   }, [mode]);
 
-  // Redirect already authenticated sessions to their portal
+  // Redirect already authenticated non-expired sessions to their portal
   useEffect(() => {
     const token = getToken();
     const user = getUser();
     if (token && user) {
-      navigate(user.role === "admin" ? "/admin" : "/face-verify", { replace: true });
+      if (isTokenExpired(token)) {
+        clearAuth();
+      } else {
+        navigate(user.role === "admin" ? "/admin" : "/face-verify", { replace: true });
+      }
     }
   }, [navigate]);
 
@@ -44,14 +50,16 @@ export default function Login() {
   };
 
   const fillDemoCredentials = () => {
-    setError("");
-    setMode("login");
-    if (role === "admin") {
-      setEmail("admin@example.com");
-      setPassword("admin123");
-    } else {
-      setEmail("student@example.com");
-      setPassword("exam123");
+    if (import.meta.env.DEV || import.meta.env.VITE_SHOW_DEMO_CREDENTIALS === "true") {
+      setError("");
+      setMode("login");
+      if (role === "admin") {
+        setEmail("admin@example.com");
+        setPassword("admin123");
+      } else {
+        setEmail("student@example.com");
+        setPassword("exam123");
+      }
     }
   };
 
@@ -62,11 +70,17 @@ export default function Login() {
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
       setError("Please enter both your email address and password.");
+      if (!trimmedEmail) {
+        emailInputRef.current?.focus();
+      } else {
+        passwordInputRef.current?.focus();
+      }
       return;
     }
 
-    if (mode === "register" && password.length < 6) {
-      setError("Password must be at least 6 characters long.");
+    if (mode === "register" && password.length < 8) {
+      setError("Password must be at least 8 characters long.");
+      passwordInputRef.current?.focus();
       return;
     }
 
@@ -87,6 +101,13 @@ export default function Login() {
       setLoading(false);
     }
   };
+
+  const passwordDescribedBy = [
+    mode === "register" ? "password-hint" : null,
+    error ? "auth-error" : null,
+  ]
+    .filter(Boolean)
+    .join(" ") || undefined;
 
   return (
     <div className="auth-page">
@@ -137,11 +158,12 @@ export default function Login() {
                 Email address
               </label>
               <input
+                ref={emailInputRef}
                 id="auth-email"
                 name="email"
                 type="email"
                 className="form-input"
-                placeholder={role === "admin" ? "admin@example.com" : "student@example.com"}
+                placeholder={role === "admin" ? "admin@institution.edu" : "student@institution.edu"}
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
@@ -154,6 +176,7 @@ export default function Login() {
                 enterKeyHint="next"
                 required
                 aria-invalid={Boolean(error) || undefined}
+                aria-describedby={error ? "auth-error" : undefined}
               />
             </div>
 
@@ -163,11 +186,12 @@ export default function Login() {
               </label>
               {mode === "register" && (
                 <span id="password-hint" className="form-hint">
-                  Minimum 6 characters.
+                  Minimum 8 characters.
                 </span>
               )}
               <div className="input-wrapper">
                 <input
+                  ref={passwordInputRef}
                   id="auth-password"
                   name="password"
                   type={showPassword ? "text" : "password"}
@@ -179,8 +203,8 @@ export default function Login() {
                     if (error) setError("");
                   }}
                   autoComplete={mode === "register" ? "new-password" : "current-password"}
-                  minLength={mode === "register" ? 6 : undefined}
-                  aria-describedby={mode === "register" ? "password-hint" : undefined}
+                  minLength={mode === "register" ? 8 : undefined}
+                  aria-describedby={passwordDescribedBy}
                   enterKeyHint="done"
                   required
                   aria-invalid={Boolean(error) || undefined}
@@ -198,7 +222,7 @@ export default function Login() {
             </div>
 
             {error && (
-              <div className="alert alert--error" role="alert" style={{ marginBottom: "1rem" }}>
+              <div id="auth-error" className="alert alert--error" role="alert" style={{ marginBottom: "1rem" }}>
                 <AlertTriangleIcon size={17} />
                 <span>{error}</span>
               </div>
@@ -234,17 +258,19 @@ export default function Login() {
             </p>
           )}
 
-          <div className="demo-box">
-            <div>
-              <strong style={{ color: "var(--text-primary)" }}>Demo {role}:</strong>{" "}
-              <span className="mono">
-                {role === "admin" ? "admin@example.com" : "student@example.com"}
-              </span>
+          {(import.meta.env.DEV || import.meta.env.VITE_SHOW_DEMO_CREDENTIALS === "true") && (
+            <div className="demo-box">
+              <div>
+                <strong style={{ color: "var(--text-primary)" }}>Demo {role}:</strong>{" "}
+                <span className="mono">
+                  {role === "admin" ? "admin@example.com" : "student@example.com"}
+                </span>
+              </div>
+              <button type="button" className="btn btn--secondary btn--sm" onClick={fillDemoCredentials}>
+                Use demo
+              </button>
             </div>
-            <button type="button" className="btn btn--secondary btn--sm" onClick={fillDemoCredentials}>
-              Use demo
-            </button>
-          </div>
+          )}
         </section>
 
         {/* RIGHT: SYSTEM OVERVIEW */}

@@ -10,6 +10,7 @@ export default function ConfirmDialog({
   busy = false,
   onConfirm,
   onCancel,
+  children,
 }) {
   const dialogRef = useRef(null);
   const titleId = useId();
@@ -27,10 +28,8 @@ export default function ConfirmDialog({
   }, [open]);
 
   const handleCancelEvent = (e) => {
-    if (busy) {
-      e.preventDefault();
-      return;
-    }
+    e.preventDefault();
+    if (busy) return;
     onCancel?.();
   };
 
@@ -49,6 +48,7 @@ export default function ConfirmDialog({
         <p id={descId} className="modal-desc">
           {description}
         </p>
+        {children}
       </div>
       <div className="modal-actions">
         <button

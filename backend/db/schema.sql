@@ -13,6 +13,15 @@ CREATE TABLE IF NOT EXISTS users (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Revoked JWT tokens (for logout & forced session invalidation)
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti             TEXT PRIMARY KEY,
+    expires_at      TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires_at
+    ON revoked_tokens (expires_at);
+
 -- Exam attempts
 CREATE TABLE IF NOT EXISTS exam_attempts (
     id                  SERIAL PRIMARY KEY,
@@ -24,10 +33,17 @@ CREATE TABLE IF NOT EXISTS exam_attempts (
     cheating_score      INTEGER NOT NULL DEFAULT 0,
     face_embedding      TEXT,
     draft_answers       JSONB NOT NULL DEFAULT '{}'::jsonb,
-    frames_analyzed     INTEGER NOT NULL DEFAULT 0,
-    started_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_heartbeat_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    ended_at            TIMESTAMPTZ
+    frames_analyzed         INTEGER NOT NULL DEFAULT 0,
+    last_frame_at           TIMESTAMPTZ,
+    max_frame_gap_seconds   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    flag_reason             TEXT,
+    liveness_verified       BOOLEAN NOT NULL DEFAULT FALSE,
+    reviewed_by             TEXT,
+    review_note             TEXT,
+    reviewed_at             TIMESTAMPTZ,
+    started_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_heartbeat_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at                TIMESTAMPTZ
 );
 
 -- Safe migrations for existing databases
@@ -42,6 +58,27 @@ ALTER TABLE exam_attempts
 
 ALTER TABLE exam_attempts
     ADD COLUMN IF NOT EXISTS frames_analyzed INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS last_frame_at TIMESTAMPTZ;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS max_frame_gap_seconds DOUBLE PRECISION NOT NULL DEFAULT 0;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS flag_reason TEXT;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS liveness_verified BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS review_note TEXT;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 
 UPDATE exam_attempts ea
 SET account_id = u.id
@@ -61,6 +98,9 @@ CREATE INDEX IF NOT EXISTS idx_exam_attempts_user_id
 
 CREATE INDEX IF NOT EXISTS idx_exam_attempts_account_id
     ON exam_attempts (account_id);
+
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_exam_id_status
+    ON exam_attempts (exam_id, status);
 
 -- Cheating events audit log
 CREATE TABLE IF NOT EXISTS cheating_events (
@@ -110,9 +150,11 @@ INSERT INTO event_weights (event_type, weight) VALUES
     ('FULLSCREEN_TERMINATED', 15),
     ('IDENTITY_MISMATCH_WARNING', 2),
     ('FACE_MISMATCH', 6),
-    ('TIME_LIMIT_EXCEEDED', 0)
-ON CONFLICT (event_type) DO UPDATE
-    SET weight = EXCLUDED.weight;
+    ('TIME_LIMIT_EXCEEDED', 0),
+    ('LOW_TELEMETRY_COVERAGE', 0),
+    ('RIGHT_CLICK_ATTEMPT', 1),
+    ('CAMERA_DISCONNECTED', 3)
+ON CONFLICT (event_type) DO NOTHING;
 
 -- Exams & questions (DB-backed exam catalog + server-side grading)
 CREATE TABLE IF NOT EXISTS exams (
@@ -126,12 +168,34 @@ CREATE TABLE IF NOT EXISTS exams (
 
 CREATE TABLE IF NOT EXISTS questions (
     id              SERIAL PRIMARY KEY,
-    exam_id         TEXT NOT NULL,
+    exam_id         TEXT NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
     prompt          TEXT NOT NULL,
     options         JSONB NOT NULL,
     correct_index   INTEGER NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Ensure FK constraint exists on pre-existing databases created without it
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'questions'::regclass
+          AND contype = 'f'
+          AND confrelid = 'exams'::regclass
+    ) THEN
+        INSERT INTO exams (id, title, description, duration_seconds, is_active)
+        SELECT DISTINCT q.exam_id, q.exam_id, '', 1800, TRUE
+        FROM questions q
+        WHERE NOT EXISTS (SELECT 1 FROM exams e WHERE e.id = q.exam_id)
+        ON CONFLICT (id) DO NOTHING;
+
+        ALTER TABLE questions
+            ADD CONSTRAINT fk_questions_exam_id
+            FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_questions_exam_id
     ON questions (exam_id, id);

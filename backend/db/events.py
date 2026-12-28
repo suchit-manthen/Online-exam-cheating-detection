@@ -2,11 +2,12 @@ import json
 import logging
 
 from config import Config
-from db.connection import db_cursor
 from services.scoring_service import (
     check_termination_reason,
     compute_warning_level,
 )
+
+from db.connection import db_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +68,17 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
 
         current_score, current_status = row
 
-        if current_status in ("TERMINATED", "COMPLETED"):
+        if current_status in ("TERMINATED", "COMPLETED", "FLAGGED"):
             logger.debug("Skipped %s for attempt %s (already %s)", event_type, attempt_id, current_status)
             return {
                 "found": True,
-                "status": None,
+                "status": current_status,
                 "warning": compute_warning_level(current_score, limit),
-                "termination_reason": None,
+                "termination_reason": (
+                    "Exam session has already been terminated."
+                    if current_status == "TERMINATED"
+                    else None
+                ),
                 "cheating_score": current_score,
                 "weight": 0,
             }
@@ -101,11 +106,12 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
                 UPDATE exam_attempts
                 SET cheating_score = %s,
                     status = %s,
+                    flag_reason = %s,
                     ended_at = NOW(),
                     last_heartbeat_at = NOW()
                 WHERE id = %s
                 """,
-                (new_score, new_status, attempt_id)
+                (new_score, new_status, term_reason, attempt_id)
             )
         else:
             cur.execute(

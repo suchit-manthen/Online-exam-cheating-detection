@@ -7,29 +7,38 @@ venv/
 .venv/
 backend/venv/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Node / Frontend
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/coverage/
 frontend/.vercel/
 
 # Environment variables (keep .env.example tracked)
 .env
-.env.local
+.env.*
+!.env.example
 backend/.env
+backend/.env.*
+!backend/.env.example
 frontend/.env
-frontend/.env.local
-frontend/.env.production.local
+frontend/.env.*
+!frontend/.env.example
 *.env.local
 
 # Archives & large model weights
 *.zip
 *.tar.gz
 *.pt
+*.onnx
 
 # IDE / Logs / OS artifacts
 .vscode/
+.idea/
 *.log
 .DS_Store
 Thumbs.db

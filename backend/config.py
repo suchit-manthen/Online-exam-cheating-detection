@@ -146,14 +146,21 @@ def _is_production():
 
 def _resolve_jwt_secret(is_prod):
     env_secret = os.environ.get("JWT_SECRET_KEY")
-    if env_secret and len(env_secret.strip()) >= 16:
-        return env_secret.strip()
+    cleaned = env_secret.strip() if env_secret else ""
     if is_prod:
-        logger.error(
-            "JWT_SECRET_KEY is missing or shorter than 16 characters in production! "
-            "Set a strong 32+ character JWT_SECRET_KEY in Render environment variables."
-        )
-    elif env_secret:
+        if len(cleaned) < 32:
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be set to at least 32 characters in production. "
+                "Set a strong 32+ character JWT_SECRET_KEY in your environment variables."
+            )
+        return cleaned
+    if len(cleaned) >= 16:
+        if len(cleaned) < 32:
+            logger.warning(
+                "JWT_SECRET_KEY is shorter than 32 characters; use a 32+ character secret in production."
+            )
+        return cleaned
+    if cleaned:
         logger.warning("JWT_SECRET_KEY is too short (<16 chars); generating an ephemeral secret.")
     else:
         logger.warning(
@@ -186,7 +193,9 @@ class Config:
 
     # Auth / JWT
     JWT_SECRET_KEY = _resolve_jwt_secret(IS_PRODUCTION)
+    JWT_ISSUER = (os.environ.get("JWT_ISSUER") or "secureexam-api").strip() or "secureexam-api"
     JWT_EXPIRY_MINUTES = _parse_int(os.environ.get("JWT_EXPIRY_MINUTES"), 120)
+    JWT_MAX_SESSION_HOURS = _parse_int(os.environ.get("JWT_MAX_SESSION_HOURS"), 8)
     # Only seed default demo accounts automatically outside production unless explicitly enabled
     SEED_DEMO_USERS = _parse_bool(os.environ.get("SEED_DEMO_USERS"), default=not IS_PRODUCTION)
 
@@ -207,6 +216,11 @@ class Config:
     TERMINATION_SCORE_THRESHOLD = _parse_int(os.environ.get("TERMINATION_SCORE_THRESHOLD"), 15)
     ABANDONED_TIMEOUT_MINUTES = _parse_int(os.environ.get("ABANDONED_TIMEOUT_MINUTES"), 5)
     EXAM_DEADLINE_GRACE_SECONDS = _parse_int(os.environ.get("EXAM_DEADLINE_GRACE_SECONDS"), 60)
+    MAX_ATTEMPTS_PER_EXAM = _parse_int(os.environ.get("MAX_ATTEMPTS_PER_EXAM"), 5)
+    MIN_FRAME_COVERAGE_SECONDS_PER_FRAME = _parse_float(
+        os.environ.get("MIN_FRAME_COVERAGE_SECONDS_PER_FRAME"), 15.0
+    )
+    MAX_TELEMETRY_GAP_SECONDS = _parse_float(os.environ.get("MAX_TELEMETRY_GAP_SECONDS"), 90.0)
 
     # Visual evidence snapshots (Phase 3)
     MAX_EVIDENCE_SNAPSHOTS = _parse_int(os.environ.get("MAX_EVIDENCE_SNAPSHOTS"), 5)
@@ -219,12 +233,13 @@ class Config:
     ENABLE_FACE_ANALYSIS = _parse_bool(os.environ.get("ENABLE_FACE_ANALYSIS"), default=True)
     ENABLE_PHONE_DETECTION = _parse_bool(os.environ.get("ENABLE_PHONE_DETECTION"), default=True)
     ENABLE_FACE_IDENTITY = _parse_bool(os.environ.get("ENABLE_FACE_IDENTITY"), default=True)
+    ENABLE_LIVENESS_CHECK = _parse_bool(os.environ.get("ENABLE_LIVENESS_CHECK"), default=True)
 
     # StateStore TTL / bounds
     STATE_TTL_SECONDS = _parse_int(os.environ.get("STATE_TTL_SECONDS"), 5400)
     MAX_TRACKED_ATTEMPTS = _parse_int(os.environ.get("MAX_TRACKED_ATTEMPTS"), 1000)
 
-    # Optional future Redis URL (unused until migrating to RedisStateStore)
+    # Optional Redis URL (enables distributed RedisStateStore & RedisSlidingWindowRateLimiter)
     REDIS_URL = os.environ.get("REDIS_URL")
 
 

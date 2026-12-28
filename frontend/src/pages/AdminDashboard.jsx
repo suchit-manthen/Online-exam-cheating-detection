@@ -1,18 +1,54 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AppHeader from "../components/AppHeader";
+import ConfirmDialog from "../components/ConfirmDialog";
 import {
   AlertTriangleIcon,
+  ArchiveIcon,
   CheckCircleIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  EditIcon,
   FlagIcon,
+  PlusIcon,
   RefreshIcon,
   SearchIcon,
+  TrashIcon,
 } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
 import { API_BASE, apiRequest } from "../config/api";
 import { authHeaders, clearAuth } from "../utils/auth";
 
 const FILTER_OPTIONS = ["ALL", "ONGOING", "FLAGGED", "TERMINATED", "COMPLETED"];
+const PAGE_SIZE = 25;
+const MIN_OPTIONS = 2;
+const MAX_OPTIONS = 6;
+const EXAM_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+
+let questionUidCounter = 1;
+function nextQuestionUid() {
+  questionUidCounter += 1;
+  return `q_${questionUidCounter}`;
+}
+
+function createBlankQuestion() {
+  return {
+    uid: nextQuestionUid(),
+    question: "",
+    options: ["", "", "", ""],
+    correct_index: 0,
+  };
+}
+
+function createDefaultExamForm() {
+  return {
+    exam_id: "",
+    title: "",
+    description: "",
+    duration_minutes: 30,
+    questions: [createBlankQuestion()],
+  };
+}
 
 function formatDateTime(iso) {
   if (!iso) return "—";
@@ -27,11 +63,12 @@ function formatDateTime(iso) {
 }
 
 function RiskMeter({ score = 0 }) {
-  const pct = Math.min(100, Math.max(6, Math.round((score / 15) * 100)));
+  const numericScore = Number(score || 0);
+  const pct = Math.min(100, Math.max(6, Math.round((numericScore / 15) * 100)));
   let color = "var(--success)";
-  if (score >= 15) color = "var(--danger)";
-  else if (score >= 8) color = "#d97706";
-  else if (score >= 5) color = "#ca8a04";
+  if (numericScore >= 15) color = "var(--danger)";
+  else if (numericScore >= 8) color = "#d97706";
+  else if (numericScore >= 5) color = "#ca8a04";
 
   return (
     <div className="risk-meter">
@@ -39,7 +76,7 @@ function RiskMeter({ score = 0 }) {
         <div className="risk-fill" style={{ width: `${pct}%`, backgroundColor: color }} />
       </div>
       <span className="mono" style={{ fontSize: "0.8125rem", fontWeight: 600, color }}>
-        {score} pts
+        {numericScore} pts
       </span>
     </div>
   );
@@ -47,23 +84,40 @@ function RiskMeter({ score = 0 }) {
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
+  const builderRef = useRef(null);
+  const sessionsTabRef = useRef(null);
+  const examsTabRef = useRef(null);
+  const activeTabRef = useRef("SESSIONS");
+  const fetchSeqRef = useRef(0);
+  const attemptsAbortRef = useRef(null);
+  const lastSummaryFetchAtRef = useRef(0);
 
   const [activeTab, setActiveTab] = useState("SESSIONS");
-  const [exams, setExams] = useState([]);
-  const [examForm, setExamForm] = useState({
-    exam_id: "",
-    title: "",
-    description: "",
-    duration_minutes: 30,
-    question: "",
-    options: ["", "", "", ""],
-    correct_index: 0,
-  });
-  const [savingExam, setSavingExam] = useState(false);
 
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  // Exam catalog & Multi-Question Exam Builder state
+  const [exams, setExams] = useState([]);
+  const [examForm, setExamForm] = useState(createDefaultExamForm);
+  const [editingExamId, setEditingExamId] = useState(null);
+  const [loadingExamId, setLoadingExamId] = useState(null);
+  const [savingExam, setSavingExam] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState(null);
+  const [archivingExam, setArchivingExam] = useState(false);
+  const [pendingForceUpdate, setPendingForceUpdate] = useState(null);
+
+  // Server-paginated attempts & global KPI state
   const [attempts, setAttempts] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [summaryAttempts, setSummaryAttempts] = useState([]);
+  const [unfilteredTotal, setUnfilteredTotal] = useState(0);
+  const [page, setPage] = useState(1);
   const [filter, setFilter] = useState("ALL");
   const [searchTerm, setSearchTerm] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [flagging, setFlagging] = useState(false);
@@ -75,28 +129,150 @@ export default function AdminDashboard() {
     document.title = "Admin Dashboard | SecureExam";
   }, []);
 
+  // Debounce search input before sending server-side query
+  useEffect(() => {
+    const trimmed = searchTerm.trim();
+    const timer = setTimeout(() => {
+      setDebouncedSearch((prev) => {
+        if (prev !== trimmed) {
+          setPage(1);
+        }
+        return trimmed;
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
   const fetchAttempts = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, forceSummary = false } = {}) => {
+      const reqSeq = fetchSeqRef.current + 1;
+      fetchSeqRef.current = reqSeq;
+      attemptsAbortRef.current?.abort();
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      attemptsAbortRef.current = controller;
+
       if (!silent) setRefreshing(true);
       try {
         setError("");
-        const data = await apiRequest("/admin/attempts", {
-          onUnauthorized: () => navigate("/", { replace: true }),
+        const offset = (page - 1) * PAGE_SIZE;
+        const params = new URLSearchParams({
+          limit: String(PAGE_SIZE),
+          offset: String(offset),
         });
-        setAttempts(Array.isArray(data) ? data : []);
-        setLastUpdated(new Date());
-      } catch (err) {
-        if (err.status === 403) {
+        if (filter !== "ALL") {
+          params.set("status", filter);
+        }
+        if (debouncedSearch) {
+          params.set("search", debouncedSearch);
+        }
+
+        const res = await fetch(`${API_BASE}/admin/attempts?${params.toString()}`, {
+          headers: authHeaders(),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+
+        if (reqSeq !== fetchSeqRef.current) return;
+
+        if (res.status === 401 || res.status === 403) {
+          if (res.status === 401) clearAuth();
           navigate("/", { replace: true });
           return;
         }
+
+        let body = null;
+        if (typeof res.json === "function") {
+          try {
+            body = await res.json();
+          } catch {
+            body = null;
+          }
+        }
+
+        if (reqSeq !== fetchSeqRef.current) return;
+
+        if (!res.ok) {
+          const message =
+            body?.error?.message ||
+            (typeof body?.error === "string" ? body.error : null) ||
+            `Failed to load exam attempts (${res.status})`;
+          throw new Error(message);
+        }
+
+        const rows = Array.isArray(body)
+          ? body
+          : Array.isArray(body?.attempts)
+          ? body.attempts
+          : [];
+        const rawHeader = res.headers?.get?.("X-Total-Count");
+        const parsedTotal =
+          rawHeader !== null &&
+          rawHeader !== undefined &&
+          rawHeader !== "" &&
+          !Number.isNaN(Number(rawHeader))
+            ? Number(rawHeader)
+            : rows.length;
+
+        if (parsedTotal > 0 && rows.length === 0 && page > 1) {
+          setPage(Math.max(1, Math.ceil(parsedTotal / PAGE_SIZE)));
+          return;
+        }
+
+        setAttempts(rows);
+        setTotalCount(parsedTotal);
+
+        const hasFullDatasetInSinglePage =
+          filter === "ALL" && !debouncedSearch && page === 1 && parsedTotal <= rows.length;
+
+        if (hasFullDatasetInSinglePage) {
+          setSummaryAttempts(rows);
+          setUnfilteredTotal(parsedTotal);
+          lastSummaryFetchAtRef.current = Date.now();
+        } else {
+          const shouldFetchSummary =
+            forceSummary ||
+            lastSummaryFetchAtRef.current === 0 ||
+            Date.now() - lastSummaryFetchAtRef.current >= 30000;
+          if (shouldFetchSummary) {
+            const sumRes = await fetch(`${API_BASE}/admin/attempts?limit=500`, {
+              headers: authHeaders(),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (reqSeq !== fetchSeqRef.current) return;
+            if (sumRes.ok) {
+              const sumData = await sumRes.json().catch(() => []);
+              if (reqSeq !== fetchSeqRef.current) return;
+              const sumRows = Array.isArray(sumData)
+                ? sumData
+                : Array.isArray(sumData?.attempts)
+                ? sumData.attempts
+                : [];
+              const sumHeader = sumRes.headers?.get?.("X-Total-Count");
+              const sumTotal =
+                sumHeader !== null &&
+                sumHeader !== undefined &&
+                sumHeader !== "" &&
+                !Number.isNaN(Number(sumHeader))
+                  ? Number(sumHeader)
+                  : sumRows.length;
+              setSummaryAttempts(sumRows);
+              setUnfilteredTotal(Math.max(sumRows.length, sumTotal));
+              lastSummaryFetchAtRef.current = Date.now();
+            }
+          }
+        }
+
+        setLastUpdated(new Date());
+      } catch (err) {
+        if (err?.name === "AbortError" || reqSeq !== fetchSeqRef.current) return;
         setError(err.message || "Failed to load exam attempts.");
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [navigate]
+    [page, filter, debouncedSearch, navigate]
   );
 
   const fetchExams = useCallback(async () => {
@@ -106,67 +282,330 @@ export default function AdminDashboard() {
       });
       setExams(Array.isArray(data?.exams) ? data.exams : []);
     } catch (err) {
+      if (err.status === 403) {
+        navigate("/", { replace: true });
+        return;
+      }
       setError(err.message || "Failed to load exams.");
     }
   }, [navigate]);
 
   useEffect(() => {
     fetchAttempts({ silent: true });
-    fetchExams();
-    const interval = setInterval(() => fetchAttempts({ silent: true }), 10000);
-    return () => clearInterval(interval);
-  }, [fetchAttempts, fetchExams]);
+    const interval = setInterval(() => {
+      if (activeTabRef.current !== "SESSIONS" || document.hidden) return;
+      fetchAttempts({ silent: true });
+    }, 10000);
+    return () => {
+      clearInterval(interval);
+      attemptsAbortRef.current?.abort();
+    };
+  }, [fetchAttempts]);
 
-  const handleCreateExam = async (e) => {
-    e.preventDefault();
+  useEffect(() => {
+    fetchExams();
+  }, [fetchExams]);
+
+  // Question Builder helpers
+  const handleResetBuilder = () => {
+    setEditingExamId(null);
+    setExamForm(createDefaultExamForm());
+  };
+
+  const handleAddQuestion = () => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: [...prev.questions, createBlankQuestion()],
+    }));
+  };
+
+  const handleRemoveQuestion = (uid) => {
+    setExamForm((prev) => {
+      if (prev.questions.length <= 1) return prev;
+      return {
+        ...prev,
+        questions: prev.questions.filter((q) => q.uid !== uid),
+      };
+    });
+  };
+
+  const handleQuestionPromptChange = (uid, value) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => (q.uid === uid ? { ...q, question: value } : q)),
+    }));
+  };
+
+  const handleOptionChange = (uid, optIdx, value) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid) return q;
+        const nextOptions = [...q.options];
+        nextOptions[optIdx] = value;
+        return { ...q, options: nextOptions };
+      }),
+    }));
+  };
+
+  const handleCorrectIndexChange = (uid, nextCorrect) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) =>
+        q.uid === uid ? { ...q, correct_index: Number(nextCorrect) } : q
+      ),
+    }));
+  };
+
+  const handleAddOption = (uid) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid || q.options.length >= MAX_OPTIONS) return q;
+        return { ...q, options: [...q.options, ""] };
+      }),
+    }));
+  };
+
+  const handleRemoveOption = (uid, optIdx) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid || q.options.length <= MIN_OPTIONS) return q;
+        const nextOptions = q.options.filter((_, idx) => idx !== optIdx);
+        let nextCorrect = q.correct_index;
+        if (q.correct_index === optIdx) nextCorrect = 0;
+        else if (q.correct_index > optIdx) nextCorrect = q.correct_index - 1;
+        return { ...q, options: nextOptions, correct_index: nextCorrect };
+      }),
+    }));
+  };
+
+  const handleEditExam = async (examItem) => {
+    setLoadingExamId(examItem.exam_id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await apiRequest(`/admin/exams/${encodeURIComponent(examItem.exam_id)}`, {
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      const detail = res?.exam || res;
+      if (!detail || !detail.exam_id) {
+        throw new Error("Received invalid exam payload from server.");
+      }
+
+      const rawQuestions = Array.isArray(detail.questions) ? detail.questions : [];
+      const mappedQuestions =
+        rawQuestions.length > 0
+          ? rawQuestions.map((q) => {
+              const rawOpts = Array.isArray(q.options) ? q.options.map((o) => String(o)) : [];
+              const paddedOpts =
+                rawOpts.length >= MIN_OPTIONS
+                  ? rawOpts.slice(0, MAX_OPTIONS)
+                  : [...rawOpts, ...Array(MIN_OPTIONS - rawOpts.length).fill("")];
+              const safeCorrect = Math.max(
+                0,
+                Math.min(paddedOpts.length - 1, Number(q.correct_index) || 0)
+              );
+              return {
+                uid: nextQuestionUid(),
+                question: String(q.question || q.prompt || ""),
+                options: paddedOpts,
+                correct_index: safeCorrect,
+              };
+            })
+          : [createBlankQuestion()];
+
+      setEditingExamId(detail.exam_id);
+      setExamForm({
+        exam_id: detail.exam_id,
+        title: String(detail.title || ""),
+        description: String(detail.description || ""),
+        duration_minutes: Math.max(1, Math.round((Number(detail.duration_seconds) || 1800) / 60)),
+        questions: mappedQuestions,
+      });
+
+      builderRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    } catch (err) {
+      setError(err.message || `Failed to load exam "${examItem.exam_id}" for editing.`);
+    } finally {
+      setLoadingExamId(null);
+    }
+  };
+
+  const buildValidatedExamPayload = () => {
+    const rawId = editingExamId || examForm.exam_id;
+    const cleanedId = String(rawId || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, "_");
+
+    if (!EXAM_ID_PATTERN.test(cleanedId)) {
+      throw new Error(
+        "Exam ID must be 2–64 characters starting with a lowercase letter or digit (only a-z, 0-9, _ and - allowed)."
+      );
+    }
+
+    if (!editingExamId && exams.some((ex) => ex.exam_id === cleanedId)) {
+      throw new Error(
+        `An exam with ID "${cleanedId}" already exists. Edit the existing exam or choose a unique Exam ID.`
+      );
+    }
+
+    const cleanedTitle = examForm.title.trim();
+    if (!cleanedTitle) {
+      throw new Error("Exam title is required.");
+    }
+
+    const mins = Number(examForm.duration_minutes);
+    if (!Number.isFinite(mins) || mins < 1 || mins > 240) {
+      throw new Error("Duration must be between 1 and 240 minutes.");
+    }
+
+    if (!examForm.questions.length) {
+      throw new Error("At least one question is required.");
+    }
+
+    const normalizedQuestions = examForm.questions.map((q, qIdx) => {
+      const prompt = q.question.trim();
+      if (!prompt) {
+        throw new Error(`Question ${qIdx + 1}: question prompt is required.`);
+      }
+
+      const indexedOpts = q.options
+        .map((opt, idx) => ({ text: opt.trim(), idx }))
+        .filter((item) => item.text.length > 0);
+
+      if (indexedOpts.length < MIN_OPTIONS) {
+        throw new Error(`Question ${qIdx + 1}: please provide at least 2 non-empty options.`);
+      }
+
+      const mappedCorrectIndex = indexedOpts.findIndex(
+        (item) => item.idx === Number(q.correct_index)
+      );
+      if (mappedCorrectIndex === -1) {
+        throw new Error(
+          `Question ${qIdx + 1}: the option marked as the correct answer cannot be blank.`
+        );
+      }
+
+      return {
+        question: prompt,
+        options: indexedOpts.map((item) => item.text),
+        correct_index: mappedCorrectIndex,
+      };
+    });
+
+    return {
+      exam_id: cleanedId,
+      title: cleanedTitle,
+      description: examForm.description.trim(),
+      duration_seconds: Math.round(mins * 60),
+      questions: normalizedQuestions,
+    };
+  };
+
+  const persistExamPayload = async (payload, { isEdit, force = false }) => {
     setSavingExam(true);
     setError("");
     setNotice("");
     try {
-      const cleanedOpts = examForm.options.map((o) => o.trim()).filter(Boolean);
-      const res = await apiRequest("/admin/exams", {
-        method: "POST",
-        body: {
-          exam_id: examForm.exam_id,
-          title: examForm.title,
-          description: examForm.description,
-          duration_seconds: Math.max(60, Number(examForm.duration_minutes || 30) * 60),
-          questions: [
-            {
-              question: examForm.question,
-              options: cleanedOpts,
-              correct_index: Number(examForm.correct_index),
-            },
-          ],
-        },
+      const endpoint = isEdit
+        ? `/admin/exams/${encodeURIComponent(payload.exam_id)}`
+        : "/admin/exams";
+      const method = isEdit ? "PUT" : "POST";
+      const body = isEdit
+        ? { ...payload, is_active: true, ...(force ? { force: true } : {}) }
+        : payload;
+
+      const res = await apiRequest(endpoint, {
+        method,
+        body,
         onUnauthorized: () => navigate("/", { replace: true }),
       });
-      setNotice(`Saved exam "${res.exam.title}" (${res.exam.exam_id}).`);
-      setExamForm({
-        exam_id: "",
-        title: "",
-        description: "",
-        duration_minutes: 30,
-        question: "",
-        options: ["", "", "", ""],
-        correct_index: 0,
-      });
+
+      const saved = res?.exam || res || payload;
+      const actionVerb = isEdit ? "Updated" : "Created";
+      setNotice(
+        `${actionVerb} exam "${saved.title || payload.title}" (${saved.exam_id || payload.exam_id}) with ${payload.questions.length} question${payload.questions.length === 1 ? "" : "s"}.`
+      );
+      setPendingForceUpdate(null);
+      handleResetBuilder();
       await fetchExams();
     } catch (err) {
+      if (isEdit && !force && (err.status === 409 || err.code === "ONGOING_ATTEMPTS")) {
+        setPendingForceUpdate({
+          payload,
+          message:
+            err.message ||
+            "Students currently have ongoing attempts on this exam. Force-updating will replace the active question set immediately.",
+        });
+        return;
+      }
       setError(err.message || "Failed to save exam.");
     } finally {
       setSavingExam(false);
     }
   };
 
+  const handleSaveExamForm = async (e) => {
+    e.preventDefault();
+    let payload;
+    try {
+      payload = buildValidatedExamPayload();
+    } catch (validationErr) {
+      setNotice("");
+      setError(validationErr.message);
+      return;
+    }
+    await persistExamPayload(payload, { isEdit: Boolean(editingExamId), force: false });
+  };
+
+  const handleConfirmForceUpdate = async () => {
+    if (!pendingForceUpdate) return;
+    await persistExamPayload(pendingForceUpdate.payload, { isEdit: true, force: true });
+  };
+
+  const handleConfirmArchive = async () => {
+    if (!archiveTarget) return;
+    setArchivingExam(true);
+    setError("");
+    setNotice("");
+    try {
+      await apiRequest(`/admin/exams/${encodeURIComponent(archiveTarget.exam_id)}`, {
+        method: "DELETE",
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      setNotice(`Archived exam "${archiveTarget.title}" (${archiveTarget.exam_id}).`);
+      if (editingExamId === archiveTarget.exam_id) {
+        handleResetBuilder();
+      }
+      setArchiveTarget(null);
+      await fetchExams();
+    } catch (err) {
+      setError(err.message || "Failed to archive exam.");
+      setArchiveTarget(null);
+    } finally {
+      setArchivingExam(false);
+    }
+  };
+
   const handleExportCsv = async () => {
     try {
       setError("");
-      const res = await fetch(`${API_BASE}/admin/attempts/export`, {
+      const params = new URLSearchParams();
+      if (filter !== "ALL") {
+        params.set("status", filter);
+      }
+      if (debouncedSearch) {
+        params.set("search", debouncedSearch);
+      }
+      const query = params.toString();
+      const res = await fetch(`${API_BASE}/admin/attempts/export${query ? `?${query}` : ""}`, {
         headers: authHeaders(),
       });
       if (res.status === 401 || res.status === 403) {
-        clearAuth();
+        if (res.status === 401) clearAuth();
         navigate("/", { replace: true });
         return;
       }
@@ -177,7 +616,7 @@ export default function AdminDashboard() {
       a.href = url;
       a.download = "exam_attempts.csv";
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       console.error("CSV export error:", err);
       setError("Failed to export CSV report.");
@@ -199,7 +638,7 @@ export default function AdminDashboard() {
           ? `Flagged ${count} abandoned exam session${count === 1 ? "" : "s"}.`
           : "No abandoned ongoing sessions found."
       );
-      await fetchAttempts({ silent: true });
+      await fetchAttempts({ silent: true, forceSummary: true });
     } catch (err) {
       setError(err.message || "Failed to check abandoned sessions.");
     } finally {
@@ -207,31 +646,51 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleFilterChange = (nextFilter) => {
+    setFilter(nextFilter);
+    setPage(1);
+  };
+
+  const handleTabKeyDown = (e) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (activeTab === "SESSIONS") {
+        setActiveTab("EXAMS");
+        examsTabRef.current?.focus();
+      } else {
+        setActiveTab("SESSIONS");
+        sessionsTabRef.current?.focus();
+      }
+    }
+  };
+
   const counts = useMemo(() => {
-    const map = { ALL: attempts.length, ONGOING: 0, FLAGGED: 0, TERMINATED: 0, COMPLETED: 0 };
-    for (const a of attempts) {
+    const map = {
+      ALL: Math.max(summaryAttempts.length, unfilteredTotal),
+      ONGOING: 0,
+      FLAGGED: 0,
+      TERMINATED: 0,
+      COMPLETED: 0,
+    };
+    for (const a of summaryAttempts) {
       if (map[a.status] !== undefined) map[a.status] += 1;
     }
     return map;
-  }, [attempts]);
+  }, [summaryAttempts, unfilteredTotal]);
 
   const avgScore = useMemo(() => {
-    const graded = attempts.filter((a) => a.submission && a.submission.total_questions > 0);
+    const graded = summaryAttempts.filter((a) => a.submission && a.submission.total_questions > 0);
     if (graded.length === 0) return null;
     const sum = graded.reduce((acc, a) => acc + a.submission.percentage, 0);
     return Math.round((sum / graded.length) * 10) / 10;
-  }, [attempts]);
+  }, [summaryAttempts]);
 
-  const filteredAttempts = useMemo(() => {
-    const query = searchTerm.trim().toLowerCase();
-    return attempts.filter((a) => {
-      const matchesStatus = filter === "ALL" || a.status === filter;
-      const userId = String(a.user_id || "").toLowerCase();
-      const examId = String(a.exam_id || "").toLowerCase();
-      const matchesSearch = !query || userId.includes(query) || examId.includes(query) || String(a.id).includes(query);
-      return matchesStatus && matchesSearch;
-    });
-  }, [attempts, filter, searchTerm]);
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const showingStart = totalCount === 0 || attempts.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const showingEnd =
+    totalCount === 0 || attempts.length === 0
+      ? 0
+      : Math.min(totalCount, (page - 1) * PAGE_SIZE + attempts.length);
 
   return (
     <div className="page-shell">
@@ -249,7 +708,12 @@ export default function AdminDashboard() {
               {lastUpdated && (
                 <span>
                   {" "}
-                  • Updated {lastUpdated.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                  • Updated{" "}
+                  {lastUpdated.toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })}
                 </span>
               )}
             </p>
@@ -268,7 +732,10 @@ export default function AdminDashboard() {
             <button
               type="button"
               className="btn btn--primary btn--sm"
-              onClick={() => fetchAttempts()}
+              onClick={() => {
+                fetchAttempts({ forceSummary: true });
+                fetchExams();
+              }}
               disabled={refreshing}
             >
               <RefreshIcon size={15} />
@@ -334,11 +801,20 @@ export default function AdminDashboard() {
         )}
 
         {/* VIEW SWITCHER */}
-        <div className="filter-tabs" role="tablist" aria-label="Admin console sections" style={{ marginBottom: "1.25rem" }}>
+        <div
+          className="filter-tabs"
+          role="tablist"
+          aria-label="Admin console sections"
+          style={{ marginBottom: "1.25rem" }}
+          onKeyDown={handleTabKeyDown}
+        >
           <button
+            ref={sessionsTabRef}
+            id="admin-tab-sessions"
             type="button"
             role="tab"
             aria-selected={activeTab === "SESSIONS"}
+            tabIndex={activeTab === "SESSIONS" ? 0 : -1}
             className={`filter-tab ${activeTab === "SESSIONS" ? "filter-tab--active" : ""}`}
             onClick={() => setActiveTab("SESSIONS")}
           >
@@ -346,9 +822,12 @@ export default function AdminDashboard() {
             <span className="filter-count mono">{counts.ALL}</span>
           </button>
           <button
+            ref={examsTabRef}
+            id="admin-tab-exams"
             type="button"
             role="tab"
             aria-selected={activeTab === "EXAMS"}
+            tabIndex={activeTab === "EXAMS" ? 0 : -1}
             className={`filter-tab ${activeTab === "EXAMS" ? "filter-tab--active" : ""}`}
             onClick={() => setActiveTab("EXAMS")}
           >
@@ -358,33 +837,122 @@ export default function AdminDashboard() {
         </div>
 
         {activeTab === "EXAMS" ? (
-          <div style={{ display: "grid", gap: "1.25rem" }}>
+          <div role="tabpanel" aria-labelledby="admin-tab-exams" style={{ display: "grid", gap: "1.25rem" }}>
+            {/* CONFIGURED EXAMS TABLE */}
             <section className="card" style={{ padding: "1.25rem" }}>
-              <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.75rem" }}>Configured Exams</h2>
-              <div className="table-wrapper">
-                <table className="data-table">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "0.75rem",
+                  flexWrap: "wrap",
+                  marginBottom: "0.875rem",
+                }}
+              >
+                <div>
+                  <h2 style={{ fontSize: "1.0625rem", margin: 0 }}>Configured Exams</h2>
+                  <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.2rem 0 0" }}>
+                    Manage active and archived assessments available to students during check-in.
+                  </p>
+                </div>
+                {editingExamId && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    onClick={handleResetBuilder}
+                  >
+                    <PlusIcon size={14} />
+                    <span>New Exam</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="exams-table-caption">
+                <table className="data-table data-table--responsive">
+                  <caption id="exams-table-caption">
+                    Configured assessment catalog ({exams.length} total)
+                  </caption>
                   <thead>
                     <tr>
                       <th scope="col">Exam ID</th>
                       <th scope="col">Title</th>
                       <th scope="col">Duration</th>
                       <th scope="col">Questions</th>
+                      <th scope="col">Status</th>
+                      <th scope="col" className="cell-right">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {exams.length > 0 ? (
-                      exams.map((ex) => (
-                        <tr key={ex.exam_id}>
-                          <th scope="row" className="mono">{ex.exam_id}</th>
-                          <td>{ex.title}</td>
-                          <td className="mono">{Math.round((ex.duration_seconds || 0) / 60)} min</td>
-                          <td className="mono">{ex.question_count}</td>
-                        </tr>
-                      ))
+                      exams.map((ex) => {
+                        const isActive = ex.is_active !== false;
+                        const isEditingThis = editingExamId === ex.exam_id;
+                        const isLoadingThis = loadingExamId === ex.exam_id;
+                        return (
+                          <tr key={ex.exam_id}>
+                            <th scope="row" className="mono">
+                              {ex.exam_id}
+                            </th>
+                            <td data-label="Title">
+                              <div className="cell-stack">
+                                <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                                  {ex.title}
+                                </span>
+                                {ex.description && (
+                                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                                    {ex.description}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td data-label="Duration" className="mono">
+                              {Math.max(1, Math.round((ex.duration_seconds || 0) / 60))} min
+                            </td>
+                            <td data-label="Questions" className="mono">
+                              {ex.question_count}
+                            </td>
+                            <td data-label="Status">
+                              <StatusBadge status={isActive ? "ACTIVE" : "ARCHIVED"} />
+                            </td>
+                            <td data-label="Actions" className="cell-right">
+                              <div className="cell-actions">
+                                <button
+                                  type="button"
+                                  className={`btn ${isEditingThis ? "btn--primary" : "btn--secondary"} btn--sm`}
+                                  onClick={() => handleEditExam(ex)}
+                                  disabled={isLoadingThis}
+                                  aria-label={`Edit ${ex.title}`}
+                                >
+                                  <EditIcon size={14} />
+                                  <span>{isLoadingThis ? "Loading..." : isEditingThis ? "Editing" : "Edit"}</span>
+                                </button>
+                                {isActive && (
+                                  <button
+                                    type="button"
+                                    className="btn btn--danger-outline btn--sm"
+                                    onClick={() => setArchiveTarget(ex)}
+                                    aria-label={`Archive ${ex.title}`}
+                                  >
+                                    <ArchiveIcon size={14} />
+                                    <span>Archive</span>
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     ) : (
                       <tr>
-                        <td colSpan={4} style={{ textAlign: "center", padding: "1.5rem", color: "var(--text-muted)" }}>
-                          No exams found.
+                        <td
+                          colSpan={6}
+                          className="cell-empty"
+                          style={{ textAlign: "center", padding: "1.75rem", color: "var(--text-muted)" }}
+                        >
+                          No exams configured yet. Use the builder below to publish your first exam.
                         </td>
                       </tr>
                     )}
@@ -393,231 +961,575 @@ export default function AdminDashboard() {
               </div>
             </section>
 
-            <section className="card" style={{ padding: "1.25rem" }}>
-              <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.75rem" }}>Create / Replace Exam</h2>
-              <form onSubmit={handleCreateExam} style={{ display: "grid", gap: "0.75rem" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "0.75rem" }}>
+            {/* MULTI-QUESTION EXAM BUILDER */}
+            <section ref={builderRef} className="card" style={{ padding: "1.25rem" }}>
+              <div className="exam-builder-header">
+                <div>
+                  <h2 style={{ fontSize: "1.0625rem", margin: 0 }}>
+                    {editingExamId ? `Edit Exam: ${editingExamId}` : "Multi-Question Exam Builder"}
+                  </h2>
+                  <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.2rem 0 0" }}>
+                    {editingExamId
+                      ? "Modify assessment metadata or question items. Saving an archived exam automatically reactivates it."
+                      : "Author a complete multi-question multiple-choice exam with 2–6 options per item."}
+                  </p>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <span className="badge badge--ongoing mono">
+                    {examForm.questions.length} Question{examForm.questions.length === 1 ? "" : "s"}
+                  </span>
+                  {editingExamId && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--sm"
+                      onClick={handleResetBuilder}
+                      disabled={savingExam}
+                    >
+                      Cancel Edit
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveExamForm} style={{ display: "grid", gap: "1rem" }}>
+                <div className="exam-meta-grid">
+                  <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                    <label htmlFor="builder-exam-id" className="form-label">
+                      Exam ID
+                    </label>
+                    <input
+                      id="builder-exam-id"
+                      className="form-input mono"
+                      placeholder="e.g. cs_midterm_2027"
+                      value={examForm.exam_id}
+                      onChange={(e) =>
+                        setExamForm((prev) => ({ ...prev, exam_id: e.target.value }))
+                      }
+                      disabled={Boolean(editingExamId)}
+                      required
+                    />
+                    <span className="form-hint">
+                      {editingExamId
+                        ? "Exam ID cannot be changed while editing."
+                        : "Lowercase letters, digits, underscores, or hyphens (2–64 chars)."}
+                    </span>
+                  </div>
+
+                  <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                    <label htmlFor="builder-exam-title" className="form-label">
+                      Exam Title
+                    </label>
+                    <input
+                      id="builder-exam-title"
+                      className="form-input"
+                      placeholder="e.g. Distributed Systems Midterm"
+                      value={examForm.title}
+                      onChange={(e) =>
+                        setExamForm((prev) => ({ ...prev, title: e.target.value }))
+                      }
+                      required
+                    />
+                  </div>
+
+                  <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                    <label htmlFor="builder-exam-duration" className="form-label">
+                      Duration (minutes)
+                    </label>
+                    <input
+                      id="builder-exam-duration"
+                      type="number"
+                      min={1}
+                      max={240}
+                      className="form-input mono"
+                      value={examForm.duration_minutes}
+                      onChange={(e) =>
+                        setExamForm((prev) => ({ ...prev, duration_minutes: e.target.value }))
+                      }
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                  <label htmlFor="builder-exam-description" className="form-label">
+                    Short Description (optional)
+                  </label>
                   <input
-                    className="search-input"
-                    style={{ paddingInlineStart: "0.75rem" }}
-                    placeholder="Exam ID (e.g. cs_midterm_1)"
-                    value={examForm.exam_id}
-                    onChange={(e) => setExamForm((prev) => ({ ...prev, exam_id: e.target.value }))}
-                    required
-                  />
-                  <input
-                    className="search-input"
-                    style={{ paddingInlineStart: "0.75rem" }}
-                    placeholder="Exam Title"
-                    value={examForm.title}
-                    onChange={(e) => setExamForm((prev) => ({ ...prev, title: e.target.value }))}
-                    required
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    max={240}
-                    className="search-input"
-                    style={{ paddingInlineStart: "0.75rem" }}
-                    placeholder="Duration (minutes)"
-                    value={examForm.duration_minutes}
-                    onChange={(e) => setExamForm((prev) => ({ ...prev, duration_minutes: e.target.value }))}
-                    required
+                    id="builder-exam-description"
+                    className="form-input"
+                    placeholder="Topics covered and student instructions..."
+                    value={examForm.description}
+                    onChange={(e) =>
+                      setExamForm((prev) => ({ ...prev, description: e.target.value }))
+                    }
                   />
                 </div>
-                <input
-                  className="search-input"
-                  style={{ paddingInlineStart: "0.75rem" }}
-                  placeholder="Short description (optional)"
-                  value={examForm.description}
-                  onChange={(e) => setExamForm((prev) => ({ ...prev, description: e.target.value }))}
-                />
-                <input
-                  className="search-input"
-                  style={{ paddingInlineStart: "0.75rem" }}
-                  placeholder="Question 1 prompt"
-                  value={examForm.question}
-                  onChange={(e) => setExamForm((prev) => ({ ...prev, question: e.target.value }))}
-                  required
-                />
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0.75rem" }}>
-                  {examForm.options.map((opt, idx) => (
-                    <input
-                      key={idx}
-                      className="search-input"
-                      style={{ paddingInlineStart: "0.75rem" }}
-                      placeholder={`Option ${String.fromCharCode(65 + idx)}`}
-                      value={opt}
-                      onChange={(e) => {
-                        const next = [...examForm.options];
-                        next[idx] = e.target.value;
-                        setExamForm((prev) => ({ ...prev, options: next }));
-                      }}
-                      required={idx < 2}
-                    />
+
+                {/* DYNAMIC QUESTIONS LIST */}
+                <div className="question-builder-list">
+                  {examForm.questions.map((q, qIdx) => (
+                    <div key={q.uid} className="question-editor-card">
+                      <div className="question-editor-header">
+                        <h3 className="question-editor-title">
+                          <span className="badge badge--neutral mono">Q{qIdx + 1}</span>
+                          <span>Question {qIdx + 1}</span>
+                        </h3>
+
+                        {examForm.questions.length > 1 && (
+                          <button
+                            type="button"
+                            className="btn btn--danger-outline btn--sm"
+                            onClick={() => handleRemoveQuestion(q.uid)}
+                            aria-label={`Remove Question ${qIdx + 1}`}
+                          >
+                            <TrashIcon size={14} />
+                            <span>Remove Question</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                        <label htmlFor={`prompt-${q.uid}`} className="form-label">
+                          Question {qIdx + 1} Prompt
+                        </label>
+                        <input
+                          id={`prompt-${q.uid}`}
+                          className="form-input"
+                          placeholder={`Enter prompt for Question ${qIdx + 1}...`}
+                          value={q.question}
+                          onChange={(e) => handleQuestionPromptChange(q.uid, e.target.value)}
+                          required
+                        />
+                      </div>
+
+                      <div className="option-editor-list" role="group" aria-label={`Question ${qIdx + 1} answer options`}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "0.5rem",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span className="form-label">
+                            Answer Options (select the radio button next to the correct answer)
+                          </span>
+                          <span className="form-hint mono">
+                            Correct: Option {String.fromCharCode(65 + q.correct_index)}
+                          </span>
+                        </div>
+
+                        {q.options.map((opt, optIdx) => {
+                          const letter = String.fromCharCode(65 + optIdx);
+                          const isCorrect = Number(q.correct_index) === optIdx;
+                          return (
+                            <div
+                              key={`${q.uid}-opt-${optIdx}`}
+                              className={`option-editor-row ${isCorrect ? "option-editor-row--correct" : ""}`}
+                            >
+                              <input
+                                type="radio"
+                                name={`correct-${q.uid}`}
+                                className="option-correct-radio"
+                                checked={isCorrect}
+                                onChange={() => handleCorrectIndexChange(q.uid, optIdx)}
+                                aria-label={`Mark Option ${letter} as correct answer for Question ${qIdx + 1}`}
+                                title={`Mark Option ${letter} as correct`}
+                              />
+                              <span className="option-letter-badge mono" aria-hidden="true">
+                                {letter}
+                              </span>
+                              <input
+                                className="option-editor-input"
+                                placeholder={`Option ${letter}${isCorrect ? " (Correct Answer)" : ""}`}
+                                aria-label={`Question ${qIdx + 1} Option ${letter}`}
+                                value={opt}
+                                onChange={(e) => handleOptionChange(q.uid, optIdx, e.target.value)}
+                                required={optIdx < MIN_OPTIONS}
+                              />
+                              {q.options.length > MIN_OPTIONS && (
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--sm option-remove-btn"
+                                  onClick={() => handleRemoveOption(q.uid, optIdx)}
+                                  aria-label={`Remove Option ${letter} from Question ${qIdx + 1}`}
+                                  title={`Remove Option ${letter}`}
+                                >
+                                  <TrashIcon size={14} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "0.75rem",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        {q.options.length < MAX_OPTIONS ? (
+                          <button
+                            type="button"
+                            className="btn btn--secondary btn--sm"
+                            onClick={() => handleAddOption(q.uid)}
+                          >
+                            <PlusIcon size={14} />
+                            <span>Add Option ({q.options.length}/{MAX_OPTIONS})</span>
+                          </button>
+                        ) : (
+                          <span className="form-hint">Maximum of {MAX_OPTIONS} options reached.</span>
+                        )}
+
+                        <label
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "0.5rem",
+                            fontSize: "0.8125rem",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <span>Correct Option:</span>
+                          <select
+                            className="form-select"
+                            aria-label={`Correct option for Question ${qIdx + 1}`}
+                            value={q.correct_index}
+                            onChange={(e) => handleCorrectIndexChange(q.uid, Number(e.target.value))}
+                          >
+                            {q.options.map((_, idx) => (
+                              <option key={idx} value={idx}>
+                                Option {String.fromCharCode(65 + idx)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    </div>
                   ))}
                 </div>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", flexWrap: "wrap" }}>
-                  <label style={{ fontSize: "0.875rem", color: "var(--text-secondary)" }}>
-                    Correct option index:{" "}
-                    <select
-                      value={examForm.correct_index}
-                      onChange={(e) => setExamForm((prev) => ({ ...prev, correct_index: Number(e.target.value) }))}
-                    >
-                      <option value={0}>A (0)</option>
-                      <option value={1}>B (1)</option>
-                      <option value={2}>C (2)</option>
-                      <option value={3}>D (3)</option>
-                    </select>
-                  </label>
-                  <button type="submit" className="btn btn--primary btn--sm" disabled={savingExam}>
-                    {savingExam ? "Saving..." : "Save Exam"}
+
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.75rem",
+                    flexWrap: "wrap",
+                    paddingTop: "0.5rem",
+                    borderTop: "1px solid var(--border)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn btn--secondary"
+                    onClick={handleAddQuestion}
+                    disabled={savingExam}
+                  >
+                    <PlusIcon size={16} />
+                    <span>Add Question</span>
                   </button>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
+                    {editingExamId && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost"
+                        onClick={handleResetBuilder}
+                        disabled={savingExam}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button type="submit" className="btn btn--primary" disabled={savingExam}>
+                      {savingExam
+                        ? "Saving Exam..."
+                        : editingExamId
+                        ? "Update Exam"
+                        : "Save Exam"}
+                    </button>
+                  </div>
                 </div>
               </form>
             </section>
           </div>
         ) : (
-          <>
-        {/* FILTER & SEARCH TOOLBAR */}
-        <div className="toolbar">
-          <div className="filter-tabs" role="group" aria-label="Filter sessions by status">
-            {FILTER_OPTIONS.map((opt) => (
-              <button
-                key={opt}
-                type="button"
-                className={`filter-tab ${filter === opt ? "filter-tab--active" : ""}`}
-                aria-pressed={filter === opt}
-                onClick={() => setFilter(opt)}
-              >
-                <span>{opt === "ALL" ? "All" : opt.charAt(0) + opt.slice(1).toLowerCase()}</span>
-                <span className="filter-count mono">{counts[opt]}</span>
-              </button>
-            ))}
-          </div>
+          <div role="tabpanel" aria-labelledby="admin-tab-sessions">
+            {/* FILTER & SEARCH TOOLBAR */}
+            <div className="toolbar">
+              <div className="filter-tabs" role="group" aria-label="Filter sessions by status">
+                {FILTER_OPTIONS.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className={`filter-tab ${filter === opt ? "filter-tab--active" : ""}`}
+                    aria-pressed={filter === opt}
+                    onClick={() => handleFilterChange(opt)}
+                  >
+                    <span>{opt === "ALL" ? "All" : opt.charAt(0) + opt.slice(1).toLowerCase()}</span>
+                    <span className="filter-count mono">{counts[opt]}</span>
+                  </button>
+                ))}
+              </div>
 
-          <search className="toolbar-right">
-            <div className="search-box">
-              <span className="search-box-icon">
-                <SearchIcon size={15} />
-              </span>
-              <label htmlFor="attempt-search" className="visually-hidden">
-                Search by student email, exam ID, or session ID
-              </label>
-              <input
-                id="attempt-search"
-                type="search"
-                className="search-input"
-                placeholder="Search student, exam, or #ID..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                autoCorrect="off"
-                spellCheck={false}
-              />
+              <search className="toolbar-right">
+                <div className="search-box">
+                  <span className="search-box-icon">
+                    <SearchIcon size={15} />
+                  </span>
+                  <label htmlFor="attempt-search" className="visually-hidden">
+                    Search by student email, exam ID, or session ID
+                  </label>
+                  <input
+                    id="attempt-search"
+                    type="search"
+                    className="search-input"
+                    placeholder="Search student, exam, or #ID..."
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    autoCorrect="off"
+                    spellCheck={false}
+                  />
+                </div>
+              </search>
             </div>
-          </search>
-        </div>
 
-        {/* RESPONSIVE ATTEMPTS TABLE */}
-        <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="attempts-table-caption">
-          <table className="data-table data-table--responsive">
-            <caption id="attempts-table-caption">
-              Exam sessions ({filteredAttempts.length} shown)
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Student</th>
-                <th scope="col">Exam</th>
-                <th scope="col">Score</th>
-                <th scope="col">Started</th>
-                <th scope="col">Status</th>
-                <th scope="col">Risk Score</th>
-                <th scope="col">Summary</th>
-                <th scope="col" className="cell-right">
-                  Action
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <tr>
-                  <td colSpan={8} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
-                    Loading exam sessions...
-                  </td>
-                </tr>
-              ) : filteredAttempts.length > 0 ? (
-                filteredAttempts.map((a) => (
-                  <tr key={a.id}>
-                    <th scope="row">
-                      <div style={{ display: "flex", flexDirection: "column" }}>
-                        <span>{a.user_id || "Unknown"}</span>
-                        <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)", fontWeight: 500 }}>
-                          Session #{a.id}
-                        </span>
-                      </div>
+            {/* RESPONSIVE ATTEMPTS TABLE */}
+            <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="attempts-table-caption">
+              <table className="data-table data-table--responsive">
+                <caption id="attempts-table-caption">
+                  Exam sessions ({totalCount} matching)
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Student</th>
+                    <th scope="col">Exam</th>
+                    <th scope="col">Score</th>
+                    <th scope="col">Started</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Risk Score</th>
+                    <th scope="col">Telemetry &amp; Summary</th>
+                    <th scope="col" className="cell-right">
+                      Action
                     </th>
-                    <td data-label="Exam">
-                      <span className="mono" style={{ fontSize: "0.8125rem" }}>
-                        {a.exam_id}
-                      </span>
-                    </td>
-                    <td data-label="Score">
-                      {a.submission ? (
-                        <span className="mono" style={{ fontWeight: 600 }}>
-                          {a.submission.score}/{a.submission.total_questions}{" "}
-                          <span style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                            ({a.submission.percentage}%)
-                          </span>
-                        </span>
-                      ) : (
-                        <span style={{ color: "var(--text-muted)" }}>—</span>
-                      )}
-                    </td>
-                    <td data-label="Started" style={{ whiteSpace: "nowrap" }}>
-                      {formatDateTime(a.started_at)}
-                    </td>
-                    <td data-label="Status">
-                      <StatusBadge status={a.status} />
-                    </td>
-                    <td data-label="Risk Score">
-                      <RiskMeter score={a.cheating_score} />
-                    </td>
-                    <td data-label="Summary" style={{ maxWidth: 300 }}>
-                      <div style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
-                        {a.flag_reason || "—"}
-                      </div>
-                      {a.event_count > 0 && (
-                        <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: 2 }}>
-                          {a.event_count} event{a.event_count === 1 ? "" : "s"} logged
-                        </div>
-                      )}
-                    </td>
-                    <td data-label="Action" className="cell-right">
-                      <button
-                        type="button"
-                        className="btn btn--secondary btn--sm"
-                        onClick={() => navigate(`/admin/attempt/${a.id}`)}
-                      >
-                        Inspect
-                      </button>
-                    </td>
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={8} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
-                    {attempts.length === 0
-                      ? "No exam sessions have been recorded yet."
-                      : "No sessions match your current filter or search query."}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-          </>
+                </thead>
+                <tbody>
+                  {loading ? (
+                    <tr>
+                      <td
+                        colSpan={8}
+                        className="cell-empty"
+                        style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}
+                      >
+                        Loading exam sessions...
+                      </td>
+                    </tr>
+                  ) : attempts.length > 0 ? (
+                    attempts.map((a) => {
+                      const framesCount = Number(a.frames_analyzed ?? 0);
+                      const isZeroTelemetryClosed = a.status !== "ONGOING" && framesCount === 0;
+                      const isReviewed = Boolean(a.reviewed_by || a.reviewed_at);
+
+                      return (
+                        <tr key={a.id}>
+                          <th scope="row">
+                            <div style={{ display: "flex", flexDirection: "column" }}>
+                              <span>{a.user_id || "Unknown"}</span>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: "0.75rem",
+                                  color: "var(--text-muted)",
+                                  fontWeight: 500,
+                                }}
+                              >
+                                Session #{a.id}
+                              </span>
+                            </div>
+                          </th>
+                          <td data-label="Exam">
+                            <span className="mono" style={{ fontSize: "0.8125rem" }}>
+                              {a.exam_id}
+                            </span>
+                          </td>
+                          <td data-label="Score">
+                            {a.submission ? (
+                              <span className="mono" style={{ fontWeight: 600 }}>
+                                {a.submission.score}/{a.submission.total_questions}{" "}
+                                <span style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                                  ({a.submission.percentage}%)
+                                </span>
+                              </span>
+                            ) : (
+                              <span style={{ color: "var(--text-muted)" }}>—</span>
+                            )}
+                          </td>
+                          <td data-label="Started" style={{ whiteSpace: "nowrap" }}>
+                            {formatDateTime(a.started_at)}
+                          </td>
+                          <td data-label="Status">
+                            <div className="session-meta-chips">
+                              <StatusBadge status={a.status} />
+                              {isReviewed && (
+                                <span
+                                  className="badge badge--reviewed"
+                                  title={
+                                    a.reviewed_by
+                                      ? `Reviewed by ${a.reviewed_by}`
+                                      : "Reviewed by proctor"
+                                  }
+                                >
+                                  Reviewed
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td data-label="Risk Score">
+                            <RiskMeter score={a.cheating_score} />
+                          </td>
+                          <td data-label="Telemetry & Summary">
+                            <div className="cell-stack">
+                              <span className="cell-stack-text">{a.flag_reason || "—"}</span>
+                              <div className="session-meta-chips">
+                                <span
+                                  className={`telemetry-pill mono ${
+                                    isZeroTelemetryClosed ? "telemetry-pill--warn" : ""
+                                  }`}
+                                  title="Webcam frames analyzed by proctoring pipeline"
+                                >
+                                  {framesCount} frame{framesCount === 1 ? "" : "s"}
+                                </span>
+                                {a.event_count > 0 && (
+                                  <span className="telemetry-pill mono">
+                                    {a.event_count} event{a.event_count === 1 ? "" : "s"}
+                                  </span>
+                                )}
+                                {a.liveness_verified && (
+                                  <span
+                                    className="telemetry-pill"
+                                    style={{ color: "var(--success)" }}
+                                  >
+                                    Liveness OK
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td data-label="Action" className="cell-right">
+                            <button
+                              type="button"
+                              className="btn btn--secondary btn--sm"
+                              onClick={() => navigate(`/admin/attempt/${a.id}`)}
+                            >
+                              Inspect
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  ) : (
+                    <tr>
+                      <td
+                        colSpan={8}
+                        className="cell-empty"
+                        style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}
+                      >
+                        {counts.ALL === 0 && filter === "ALL" && !debouncedSearch
+                          ? "No exam sessions have been recorded yet."
+                          : "No sessions match your current filter or search query."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* SERVER-SIDE PAGINATION BAR */}
+            <nav className="pagination-bar" aria-label="Exam sessions pagination">
+              <span className="pagination-info">
+                {totalCount > 0 ? (
+                  <>
+                    Showing <strong className="mono">{showingStart}</strong>–
+                    <strong className="mono">{showingEnd}</strong> of{" "}
+                    <strong className="mono">{totalCount}</strong> session
+                    {totalCount === 1 ? "" : "s"}
+                  </>
+                ) : (
+                  "Showing 0 of 0 sessions"
+                )}
+              </span>
+
+              <div className="pagination-controls">
+                <span className="pagination-info mono" style={{ marginInlineEnd: "0.25rem" }}>
+                  Page {page} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={page <= 1 || loading}
+                >
+                  <ChevronLeftIcon size={15} />
+                  <span>Previous</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={page >= totalPages || loading}
+                >
+                  <span>Next</span>
+                  <ChevronRightIcon size={15} />
+                </button>
+              </div>
+            </nav>
+          </div>
         )}
       </main>
+
+      {/* ARCHIVE EXAM CONFIRMATION DIALOG */}
+      <ConfirmDialog
+        open={Boolean(archiveTarget)}
+        title="Archive this exam?"
+        description={
+          archiveTarget
+            ? `Archiving "${archiveTarget.title}" (${archiveTarget.exam_id}) removes it from the active student check-in catalog. Historical attempts and grades remain intact, and you can reactivate it later by editing and saving it.`
+            : ""
+        }
+        confirmLabel="Archive Exam"
+        cancelLabel="Keep Active"
+        confirmVariant="danger"
+        busy={archivingExam}
+        onConfirm={handleConfirmArchive}
+        onCancel={() => {
+          if (!archivingExam) setArchiveTarget(null);
+        }}
+      />
+
+      {/* 409 ONGOING ATTEMPTS FORCE-UPDATE CONFIRMATION DIALOG */}
+      <ConfirmDialog
+        open={Boolean(pendingForceUpdate)}
+        title="Active exam sessions in progress"
+        description={
+          pendingForceUpdate?.message ||
+          "Students are currently taking this exam. Do you want to force-update the exam questions and metadata anyway?"
+        }
+        confirmLabel="Force Update Exam"
+        cancelLabel="Cancel"
+        confirmVariant="danger"
+        busy={savingExam}
+        onConfirm={handleConfirmForceUpdate}
+        onCancel={() => {
+          if (!savingExam) setPendingForceUpdate(null);
+        }}
+      />
     </div>
   );
 }

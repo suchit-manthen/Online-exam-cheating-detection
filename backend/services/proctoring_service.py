@@ -1,5 +1,6 @@
 import logging
 import time
+from threading import Lock
 
 from config import Config
 from db.attempts import (
@@ -10,13 +11,17 @@ from db.attempts import (
     terminate_attempt,
     touch_heartbeat,
 )
+try:
+    from db.attempts import flush_attempt_telemetry
+except ImportError:
+    flush_attempt_telemetry = None
 from db.events import log_event_and_evaluate
 from proctoring.face import analyze_face, get_face_detector_status
 from proctoring.face_auth import (
-    cosine_distance,
     evaluate_face_match,
     get_face_embedding as extract_embedding,
     get_identity_status,
+    is_valid_biometric_embedding,
 )
 from proctoring.phone import detect_phone, get_phone_detector_status
 from services.state_store import create_state_store
@@ -27,6 +32,8 @@ logger = logging.getLogger(__name__)
 # =================================================
 # PROFILE-DRIVEN THRESHOLDS & COOLDOWNS
 # =================================================
+# Module-level names kept as default aliases for backwards compatibility with
+# callers/tests; live processing reads Config.PROCTORING_SETTINGS via _setting().
 _S = Config.PROCTORING_SETTINGS
 
 NO_FACE_THRESHOLD = _S["no_face_consecutive"]
@@ -68,7 +75,11 @@ state_store = create_state_store(
     max_entries=Config.MAX_TRACKED_ATTEMPTS,
 )
 
-_storage = get_storage_service()
+_telemetry_lock = Lock()
+
+
+def _setting(key, default=None):
+    return Config.PROCTORING_SETTINGS.get(key, default)
 
 
 def cache_face_embedding(attempt_id, embedding):
@@ -104,7 +115,7 @@ def _capture_evidence(attempt_id, event_type, frame, now):
     if used >= Config.MAX_EVIDENCE_SNAPSHOTS:
         return None
     try:
-        url = _storage.save_snapshot(attempt_id, event_type, frame)
+        url = get_storage_service().save_snapshot(attempt_id, event_type, frame)
         if url:
             state_store.update_state(attempt_id, {"evidence_count": used + 1})
         return url
@@ -130,8 +141,112 @@ def _log_violation(event_type, attempt_id, frame=None, now=None, details=None):
         return log_event_and_evaluate(event_type, attempt_id)
 
 
+def _flush_telemetry_to_db(attempt_id, frame_delta=0, max_gap_seconds=None) -> bool:
+    if flush_attempt_telemetry is not None:
+        try:
+            try:
+                flush_attempt_telemetry(
+                    attempt_id,
+                    frame_delta=frame_delta,
+                    max_gap_seconds=max_gap_seconds,
+                )
+            except TypeError:
+                flush_attempt_telemetry(attempt_id, frame_delta=frame_delta)
+            return True
+        except Exception as exc:
+            logger.warning("Telemetry flush failed for attempt %s: %s", attempt_id, exc)
+            return False
+
+    # Fallback when flush_attempt_telemetry is unavailable
+    ok = True
+    try:
+        touch_heartbeat(attempt_id)
+    except Exception as exc:
+        ok = False
+        logger.warning("Heartbeat update failed for attempt %s: %s", attempt_id, exc)
+    if frame_delta > 0:
+        try:
+            try:
+                increment_frames_analyzed(attempt_id, delta=frame_delta)
+            except TypeError:
+                increment_frames_analyzed(attempt_id)
+        except Exception as exc:
+            ok = False
+            logger.warning("Failed to increment frames_analyzed for attempt %s: %s", attempt_id, exc)
+    return ok
+
+
+def _requeue_pending_frames(attempt_id, pending, now):
+    if pending <= 0:
+        return
+    try:
+        state_store.increment_counter(attempt_id, "pending_frames", now=now, delta=pending)
+    except TypeError:
+        for _ in range(pending):
+            state_store.increment_counter(attempt_id, "pending_frames", now=now)
+
+
+def _record_and_maybe_flush_telemetry(attempt_id, now):
+    """
+    Buffer frames_analyzed in state_store and flush together with last_heartbeat_at.
+    Tracks max inter-frame gap to defeat blackout + burst-frame bypasses.
+    Flushes immediately on the first analyzed frame (so frames_analyzed >= 1 right away),
+    then batches subsequent frames every HEARTBEAT_INTERVAL_SECONDS in a single DB roundtrip.
+    """
+    delta_to_flush = None
+    gap_to_flush = None
+    with _telemetry_lock:
+        state = state_store.get_state(attempt_id)
+        first_frame = not bool(state.get("telemetry_started", False))
+        prev_ts = state.get("last_frame_ts")
+        prev_max_gap = float(state.get("max_gap_seconds") or 0.0)
+        if prev_ts is not None:
+            gap = max(0.0, float(now) - float(prev_ts))
+            max_gap = max(prev_max_gap, gap)
+        else:
+            max_gap = prev_max_gap
+        state_store.update_state(
+            attempt_id,
+            {"last_frame_ts": float(now), "max_gap_seconds": max_gap},
+        )
+        state_store.increment_counter(attempt_id, "pending_frames", now=now)
+        heartbeat_due = state_store.try_acquire_cooldown(
+            attempt_id, "__heartbeat__", HEARTBEAT_INTERVAL_SECONDS, now=now
+        )
+        if first_frame or heartbeat_due:
+            delta_to_flush = state_store.drain_counter(attempt_id, "pending_frames")
+            gap_to_flush = max_gap
+            if delta_to_flush <= 0 and not first_frame:
+                return
+
+    if delta_to_flush is not None:
+        if _flush_telemetry_to_db(attempt_id, frame_delta=delta_to_flush, max_gap_seconds=gap_to_flush):
+            state_store.update_state(attempt_id, {"telemetry_started": True})
+        elif delta_to_flush > 0:
+            _requeue_pending_frames(attempt_id, delta_to_flush, now)
+
+
+def flush_pending_frames(attempt_id):
+    """Flush any buffered frames_analyzed count for an attempt to PostgreSQL."""
+    pending = state_store.drain_counter(attempt_id, "pending_frames")
+    if pending <= 0:
+        return 0
+
+    state = state_store.get_state(attempt_id)
+    max_gap = float(state.get("max_gap_seconds") or 0.0)
+    if not _flush_telemetry_to_db(attempt_id, frame_delta=pending, max_gap_seconds=max_gap):
+        _requeue_pending_frames(attempt_id, pending, time.time())
+        return 0
+    state_store.update_state(attempt_id, {"telemetry_started": True})
+    return pending
+
+
 def clear_attempt_state(attempt_id):
-    """Evict all cached tracking state when an attempt closes."""
+    """Flush remaining buffered telemetry and evict all cached tracking state when an attempt closes."""
+    try:
+        flush_pending_frames(attempt_id)
+    except Exception as exc:
+        logger.warning("Pending frame flush during state clear failed for attempt %s: %s", attempt_id, exc)
     state_store.clear_attempt(attempt_id)
 
 
@@ -145,10 +260,13 @@ def get_ml_capabilities():
         "face_analysis": get_face_detector_status(),
         "phone_detection": get_phone_detector_status(),
         "face_identity": get_identity_status(),
+        "liveness_check": "enabled" if getattr(Config, "ENABLE_LIVENESS_CHECK", True) else "disabled",
     }
 
 
 def _merge_eval(response, eval_result):
+    if not eval_result:
+        return
     if eval_result.get("status"):
         response["status"] = eval_result["status"]
     if eval_result.get("termination_reason") and not response.get("termination_reason"):
@@ -159,26 +277,21 @@ def _merge_eval(response, eval_result):
         response["warning"] = eval_result["warning"]
 
 
-def _maybe_touch_heartbeat(attempt_id, now):
-    if not state_store.try_acquire_cooldown(attempt_id, "__heartbeat__", HEARTBEAT_INTERVAL_SECONDS, now=now):
-        return
-    try:
-        touch_heartbeat(attempt_id)
-    except Exception as exc:
-        logger.warning("Heartbeat update failed for attempt %s: %s", attempt_id, exc)
-
-
 def _should_run_identity_check(attempt_id, now):
     state = state_store.get_state(attempt_id)
+    interval = (
+        _setting("identity_recheck_interval", IDENTITY_RECHECK_INTERVAL_SECONDS)
+        if state.get("identity_fast_recheck")
+        else _setting("identity_check_interval", IDENTITY_CHECK_INTERVAL_SECONDS)
+    )
     if state.get("force_identity_recheck"):
         state_store.update_state(attempt_id, {"force_identity_recheck": False})
-        state_store.try_acquire_cooldown(attempt_id, "__identity_check__", 0, now=now)
+        if hasattr(state_store, "reset_cooldown"):
+            state_store.reset_cooldown(attempt_id, "__identity_check__")
+        # Acquire a fresh normal/fast-recheck cooldown window so we run immediately now
+        # without re-running on every subsequent frame.
+        state_store.try_acquire_cooldown(attempt_id, "__identity_check__", interval, now=now)
         return True
-    interval = (
-        IDENTITY_RECHECK_INTERVAL_SECONDS
-        if state.get("identity_fast_recheck")
-        else IDENTITY_CHECK_INTERVAL_SECONDS
-    )
     return state_store.try_acquire_cooldown(attempt_id, "__identity_check__", interval, now=now)
 
 
@@ -199,24 +312,24 @@ def _resolve_eval(attempt_id, logged_eval):
 def process_frame(attempt_id, frame):
     """Run AI checks with hysteresis, anti-swap rechecks, and evidence capture."""
     now = time.time()
-    _maybe_touch_heartbeat(attempt_id, now)
-    try:
-        increment_frames_analyzed(attempt_id)
-    except Exception as exc:
-        logger.warning("Failed to increment frames_analyzed for attempt %s: %s", attempt_id, exc)
+    _record_and_maybe_flush_telemetry(attempt_id, now)
 
     stored_embedding = _get_cached_embedding(attempt_id)
-    run_identity = stored_embedding is not None and _should_run_identity_check(attempt_id, now)
+    has_biometric_ref = is_valid_biometric_embedding(stored_embedding)
+    run_identity = has_biometric_ref and _should_run_identity_check(attempt_id, now)
 
     phone_detected = detect_phone(frame)
     face_result = analyze_face(frame, return_crop=run_identity)
 
     live_embedding = None
-    if run_identity and face_result["faces"] == 1 and face_result.get("face_crop") is not None:
-        try:
-            live_embedding = extract_embedding(face_result["face_crop"])
-        except Exception as exc:
-            logger.warning("Face embedding extraction failed for attempt %s: %s", attempt_id, exc)
+    if run_identity and face_result["faces"] == 1:
+        if face_result.get("face_crop") is not None:
+            try:
+                live_embedding = extract_embedding(face_result["face_crop"])
+            except Exception as exc:
+                logger.warning("Face embedding extraction failed for attempt %s: %s", attempt_id, exc)
+        if live_embedding is None:
+            state_store.update_state(attempt_id, {"force_identity_recheck": True})
 
     response = {
         "faces_detected": face_result["faces"],
@@ -235,10 +348,12 @@ def process_frame(attempt_id, frame):
     last_eval = None
 
     # ---------------- PHONE (with consecutive-frame hysteresis) ----------------
+    phone_consecutive = _setting("phone_consecutive", PHONE_CONSECUTIVE)
+    phone_cooldown = _setting("phone_cooldown", PHONE_COOLDOWN)
     if phone_detected:
         p_count = state_store.increment_counter(attempt_id, "phone", now=now)
-        if p_count >= PHONE_CONSECUTIVE and state_store.try_acquire_cooldown(
-            attempt_id, "PHONE_DETECTED", PHONE_COOLDOWN, now=now
+        if p_count >= phone_consecutive and state_store.try_acquire_cooldown(
+            attempt_id, "PHONE_DETECTED", phone_cooldown, now=now
         ):
             last_eval = _log_violation("PHONE_DETECTED", attempt_id, frame=frame, now=now)
             response["confirmed_event"] = "PHONE_DETECTED"
@@ -253,8 +368,10 @@ def process_frame(attempt_id, frame):
         # Anti-swap: force immediate identity re-check once a single face returns
         state_store.update_state(attempt_id, {"force_identity_recheck": True})
         count = state_store.increment_counter(attempt_id, "no_face", now=now)
-        if count >= NO_FACE_THRESHOLD and state_store.try_acquire_cooldown(
-            attempt_id, "NO_FACE", NO_FACE_COOLDOWN, now=now
+        no_face_threshold = _setting("no_face_consecutive", NO_FACE_THRESHOLD)
+        no_face_cooldown = _setting("no_face_cooldown", NO_FACE_COOLDOWN)
+        if count >= no_face_threshold and state_store.try_acquire_cooldown(
+            attempt_id, "NO_FACE", no_face_cooldown, now=now
         ):
             last_eval = _log_violation("NO_FACE", attempt_id, frame=frame, now=now)
             response["confirmed_event"] = response["confirmed_event"] or "NO_FACE"
@@ -272,8 +389,10 @@ def process_frame(attempt_id, frame):
         # Anti-swap: force immediate identity re-check once a single face returns
         state_store.update_state(attempt_id, {"force_identity_recheck": True})
         mf_count = state_store.increment_counter(attempt_id, "multiple_faces", now=now)
-        if mf_count >= MULTIPLE_FACES_CONSECUTIVE and state_store.try_acquire_cooldown(
-            attempt_id, "MULTIPLE_FACES", MULTIPLE_FACES_COOLDOWN, now=now
+        mf_consecutive = _setting("multiple_faces_consecutive", MULTIPLE_FACES_CONSECUTIVE)
+        mf_cooldown = _setting("multiple_faces_cooldown", MULTIPLE_FACES_COOLDOWN)
+        if mf_count >= mf_consecutive and state_store.try_acquire_cooldown(
+            attempt_id, "MULTIPLE_FACES", mf_cooldown, now=now
         ):
             last_eval = _log_violation("MULTIPLE_FACES", attempt_id, frame=frame, now=now)
             response["confirmed_event"] = response["confirmed_event"] or "MULTIPLE_FACES"
@@ -288,13 +407,15 @@ def process_frame(attempt_id, frame):
 
     # ---------------- HEAD DIRECTION (yaw + pitch down, deduplicated with gaze) ----------------
     head_active = event in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN")
+    head_consecutive = _setting("head_consecutive", HEAD_CONSECUTIVE)
+    head_cooldown = _setting("head_cooldown", HEAD_COOLDOWN)
     if head_active:
         h_count = state_store.increment_counter(attempt_id, f"head:{event}", now=now)
         for other in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN"):
             if other != event:
                 state_store.reset_counter(attempt_id, f"head:{other}")
-        if h_count >= HEAD_CONSECUTIVE and state_store.try_acquire_cooldown(
-            attempt_id, event, HEAD_COOLDOWN, now=now
+        if h_count >= head_consecutive and state_store.try_acquire_cooldown(
+            attempt_id, event, head_cooldown, now=now
         ):
             last_eval = _log_violation(event, attempt_id, frame=frame, now=now)
             response["confirmed_event"] = response["confirmed_event"] or event
@@ -306,12 +427,14 @@ def process_frame(attempt_id, frame):
 
     # ---------------- GAZE DIRECTION (only when head isn't already turned) ----------------
     gaze_event = face_result.get("gaze_event")
+    gaze_consecutive = _setting("gaze_consecutive", GAZE_CONSECUTIVE)
+    gaze_cooldown = _setting("gaze_cooldown", GAZE_COOLDOWN)
     if not head_active and gaze_event in ("GAZE_LEFT", "GAZE_RIGHT"):
         g_count = state_store.increment_counter(attempt_id, f"gaze:{gaze_event}", now=now)
         other_gaze = "GAZE_RIGHT" if gaze_event == "GAZE_LEFT" else "GAZE_LEFT"
         state_store.reset_counter(attempt_id, f"gaze:{other_gaze}")
-        if g_count >= GAZE_CONSECUTIVE and state_store.try_acquire_cooldown(
-            attempt_id, gaze_event, GAZE_COOLDOWN, now=now
+        if g_count >= gaze_consecutive and state_store.try_acquire_cooldown(
+            attempt_id, gaze_event, gaze_cooldown, now=now
         ):
             last_eval = _log_violation(gaze_event, attempt_id, frame=frame, now=now)
             response["confirmed_event"] = response["confirmed_event"] or gaze_event
@@ -321,12 +444,17 @@ def process_frame(attempt_id, frame):
         state_store.reset_counter(attempt_id, "gaze:GAZE_RIGHT")
 
     # ---------------- DUAL-BAND IDENTITY VERIFICATION (Anti-Swap) ----------------
-    if stored_embedding is not None and live_embedding is not None:
+    if has_biometric_ref and is_valid_biometric_embedding(live_embedding):
+        match_threshold = _setting("identity_match_threshold", FACE_MISMATCH_THRESHOLD)
+        hard_mismatch_threshold = _setting("identity_hard_mismatch_threshold", FACE_HARD_MISMATCH_THRESHOLD)
+        mismatch_consecutive = _setting("identity_mismatch_consecutive", FACE_MISMATCH_CONSECUTIVE)
+        uncertain_consecutive = _setting("identity_uncertain_consecutive", FACE_UNCERTAIN_CONSECUTIVE)
+
         band, distance = evaluate_face_match(
             stored_embedding,
             live_embedding,
-            match_threshold=FACE_MISMATCH_THRESHOLD,
-            hard_mismatch_threshold=FACE_HARD_MISMATCH_THRESHOLD,
+            match_threshold=match_threshold,
+            hard_mismatch_threshold=hard_mismatch_threshold,
         )
         dist_details = {"distance": round(float(distance), 4), "band": band}
 
@@ -339,10 +467,10 @@ def process_frame(attempt_id, frame):
             triggered = False
             if band == "MISMATCH":
                 mismatches = state_store.increment_counter(attempt_id, "face_mismatch", now=now)
-                triggered = mismatches >= FACE_MISMATCH_CONSECUTIVE
+                triggered = mismatches >= mismatch_consecutive
             else:
                 uncertain = state_store.increment_counter(attempt_id, "identity_uncertain", now=now)
-                triggered = uncertain >= FACE_UNCERTAIN_CONSECUTIVE
+                triggered = uncertain >= uncertain_consecutive
 
             if triggered:
                 warned = _get_identity_warned(attempt_id)
@@ -360,14 +488,16 @@ def process_frame(attempt_id, frame):
                     response["warning"] = "IDENTITY_MISMATCH"
                     response["confirmed_event"] = "IDENTITY_MISMATCH_WARNING"
                 else:
-                    _log_violation(
+                    eval_res = _log_violation(
                         "FACE_MISMATCH",
                         attempt_id,
                         frame=frame,
                         now=now,
                         details=dist_details,
                     )
-                    terminate_attempt(attempt_id)
+                    _merge_eval(response, _resolve_eval(attempt_id, eval_res))
+                    if response["status"] != "TERMINATED":
+                        terminate_attempt(attempt_id)
                     response["status"] = "TERMINATED"
                     response["termination_reason"] = "Terminated: Repeated Identity Mismatch"
                     response["confirmed_event"] = "FACE_MISMATCH"

@@ -42,6 +42,14 @@ function App() {
           </ProtectedRoute>
         }
       />
+      <Route
+        path="/admin/attempts/:id"
+        element={
+          <ProtectedRoute role="admin">
+            <AttemptDetails />
+          </ProtectedRoute>
+        }
+      />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

@@ -3,6 +3,9 @@ const STATUS_META = {
   ONGOING: { label: "Ongoing", cls: "badge--ongoing" },
   FLAGGED: { label: "Flagged", cls: "badge--flagged" },
   TERMINATED: { label: "Terminated", cls: "badge--terminated" },
+  ACTIVE: { label: "Active", cls: "badge--completed" },
+  ARCHIVED: { label: "Archived", cls: "badge--neutral" },
+  INACTIVE: { label: "Archived", cls: "badge--neutral" },
 };
 
 export default function StatusBadge({ status }) {

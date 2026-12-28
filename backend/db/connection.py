@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import contextmanager
 from threading import Lock
 
@@ -10,40 +11,83 @@ from config import Config
 logger = logging.getLogger(__name__)
 
 _pool = None
+_pool_pid = None
+_pool_config = {}
 _pool_lock = Lock()
 
 
+def _reset_pool_after_fork():
+    """Discard inherited parent pool in forked child processes without closing parent sockets."""
+    global _pool, _pool_pid, _pool_lock
+    _pool = None
+    _pool_pid = None
+    _pool_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_after_fork)
+
+
 def init_db_pool(database_url=None, minconn=None, maxconn=None):
-    """Initialize (or return) the shared ThreadedConnectionPool."""
-    global _pool
-    if _pool is not None:
+    """Initialize (or return) a fork-safe, process-local ThreadedConnectionPool."""
+    global _pool, _pool_pid, _pool_config
+    current_pid = os.getpid()
+    if _pool is not None and _pool_pid == current_pid:
         return _pool
 
-    dsn = database_url or Config.DATABASE_URL
-    if not dsn:
-        raise RuntimeError(
-            "DATABASE_URL is not configured. Set it in backend/.env or environment variables."
-        )
-    if dsn.startswith("postgres://"):
-        dsn = "postgresql://" + dsn[len("postgres://"):]
-
     with _pool_lock:
-        if _pool is None:
-            _min = minconn if minconn is not None else Config.DB_POOL_MIN
-            _max = maxconn if maxconn is not None else Config.DB_POOL_MAX
-            _pool = ThreadedConnectionPool(_min, _max, dsn=dsn, connect_timeout=10)
-            logger.info("PostgreSQL connection pool initialized (min=%s, max=%s)", _min, _max)
+        if _pool is not None and _pool_pid == current_pid:
+            return _pool
+
+        if _pool is not None and _pool_pid != current_pid:
+            # Inherited from parent before fork; discard reference without closing shared sockets
+            logger.info(
+                "Detected process fork (parent pid=%s, worker pid=%s); opening fresh DB pool",
+                _pool_pid,
+                current_pid,
+            )
+            _pool = None
+            _pool_pid = None
+
+        dsn = database_url or _pool_config.get("database_url") or Config.DATABASE_URL
+        if not dsn:
+            raise RuntimeError(
+                "DATABASE_URL is not configured. Set it in backend/.env or environment variables."
+            )
+        if dsn.startswith("postgres://"):
+            dsn = "postgresql://" + dsn[len("postgres://"):]
+
+        _min = minconn if minconn is not None else _pool_config.get("minconn", Config.DB_POOL_MIN)
+        _max = maxconn if maxconn is not None else _pool_config.get("maxconn", Config.DB_POOL_MAX)
+        _pool_config = {"database_url": dsn, "minconn": _min, "maxconn": _max}
+        _pool = ThreadedConnectionPool(_min, _max, dsn=dsn, connect_timeout=10)
+        _pool_pid = current_pid
+        logger.info(
+            "PostgreSQL connection pool initialized (pid=%s, min=%s, max=%s)",
+            current_pid,
+            _min,
+            _max,
+        )
     return _pool
 
 
 def close_db_pool():
-    """Close all pooled connections cleanly."""
-    global _pool
+    """Close all pooled connections cleanly for the current process."""
+    global _pool, _pool_pid
+    current_pid = os.getpid()
     with _pool_lock:
         if _pool is not None:
-            _pool.closeall()
+            if _pool_pid == current_pid:
+                _pool.closeall()
+                logger.info("PostgreSQL connection pool closed (pid=%s)", current_pid)
+            else:
+                logger.info(
+                    "Discarding inherited DB pool without closing parent sockets (parent pid=%s, pid=%s)",
+                    _pool_pid,
+                    current_pid,
+                )
             _pool = None
-            logger.info("PostgreSQL connection pool closed")
+            _pool_pid = None
 
 
 @contextmanager

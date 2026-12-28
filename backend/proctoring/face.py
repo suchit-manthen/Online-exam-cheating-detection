@@ -1,6 +1,8 @@
+import importlib.util
 import logging
 import math
 import os
+import threading
 from threading import Lock
 
 import cv2
@@ -11,63 +13,175 @@ from config import Config
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------
-# Lazy Thread-Safe MediaPipe / OpenCV Face Setup
+# Lazy Thread-Local MediaPipe / OpenCV Face Setup
 # --------------------------------------------------
-_mp_lock = Lock()
-_face_mesh = None
-_face_detection = None
+# _mp_init_lock guards only the one-time import/availability probe.
+# Each worker thread owns its own FaceMesh, FaceDetection, and CascadeClassifier
+# via threading.local() so concurrent Gunicorn threads run in true parallel.
+_mp_init_lock = Lock()
+_mp_module = None
 _mediapipe_available = None
-_haar_cascade = None
+_thread_local = threading.local()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HAAR_PATH = os.path.join(BASE_DIR, "haarcascade_frontalface_default.xml")
 
+# MediaPipe 6-point eye landmark indices (Soukupova & Cech EAR convention)
+# [outer/inner corner, upper1, upper2, opposite corner, lower2, lower1]
+_RIGHT_EYE_EAR_IDX = (33, 160, 158, 133, 153, 144)
+_LEFT_EYE_EAR_IDX = (362, 385, 387, 263, 373, 380)
 
-def _ensure_mediapipe_locked():
-    global _face_mesh, _face_detection, _mediapipe_available
+# Anti-spoofing / quality thresholds
+LIVENESS_MIN_MAD = 0.8
+LIVENESS_MIN_LANDMARK_SHIFT = 0.012
+LIVENESS_MIN_EAR_RANGE = 0.05
+BLUR_LAPLACIAN_THRESHOLD = 25.0
+
+
+class _MediaPipeHolder:
+    """Owns per-thread MediaPipe graphs and closes them when the thread exits."""
+
+    def __init__(self, mesh, detection):
+        self.mesh = mesh
+        self.detection = detection
+
+    def close(self):
+        for attr in ("mesh", "detection"):
+            graph = getattr(self, attr, None)
+            if graph is not None:
+                try:
+                    graph.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def __del__(self):
+        self.close()
+
+
+def _to_rgb(frame):
+    if frame.ndim == 2:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+    if frame.ndim == 3 and frame.shape[2] == 1:
+        return cv2.cvtColor(frame[:, :, 0], cv2.COLOR_GRAY2RGB)
+    if frame.ndim == 3 and frame.shape[2] == 4:
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+
+def _to_gray(frame):
+    if frame.ndim == 2:
+        return frame
+    if frame.ndim == 3 and frame.shape[2] == 1:
+        return frame[:, :, 0]
+    if frame.ndim == 3 and frame.shape[2] == 4:
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
+def _ensure_mediapipe_available():
+    global _mp_module, _mediapipe_available
+    if not Config.ENABLE_FACE_ANALYSIS:
+        return False
     if _mediapipe_available is not None:
         return _mediapipe_available
 
-    if not Config.ENABLE_FACE_ANALYSIS:
-        _mediapipe_available = False
-        return False
+    with _mp_init_lock:
+        if _mediapipe_available is not None:
+            return _mediapipe_available
+        mesh = None
+        detection = None
+        try:
+            import mediapipe as mp
 
-    try:
-        import mediapipe as mp
+            if not hasattr(mp, "solutions") or not hasattr(mp.solutions, "face_mesh"):
+                raise RuntimeError("mediapipe.solutions.face_mesh not available")
 
-        _face_mesh = mp.solutions.face_mesh.FaceMesh(
-            static_image_mode=True,
-            max_num_faces=2,
-            refine_landmarks=True,
-            min_detection_confidence=0.45,
-        )
-        _face_detection = mp.solutions.face_detection.FaceDetection(
-            model_selection=0,
-            min_detection_confidence=0.4,
-        )
-        _mediapipe_available = True
-        logger.info("MediaPipe FaceMesh & FaceDetection initialized")
-    except Exception as exc:
-        _mediapipe_available = False
-        logger.warning("MediaPipe unavailable (%s); falling back to OpenCV Haar Cascade", exc)
+            # Warm-validate construction on the initializing thread so broken
+            # model assets trigger immediate fallback instead of failing later.
+            mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=True,
+                max_num_faces=2,
+                refine_landmarks=True,
+                min_detection_confidence=0.45,
+            )
+            detection = mp.solutions.face_detection.FaceDetection(
+                model_selection=0,
+                min_detection_confidence=0.4,
+            )
+            _thread_local.mp_holder = _MediaPipeHolder(mesh, detection)
+            _mp_module = mp
+            _mediapipe_available = True
+            logger.info("MediaPipe FaceMesh & FaceDetection initialized (per-thread instances)")
+        except Exception as exc:
+            for graph in (mesh, detection):
+                if graph is not None:
+                    try:
+                        graph.close()
+                    except Exception:
+                        pass
+            _mediapipe_available = False
+            logger.warning("MediaPipe unavailable (%s); falling back to OpenCV Haar Cascade", exc)
 
     return _mediapipe_available
 
 
-def _ensure_haar_locked():
-    global _haar_cascade
-    if _haar_cascade is not None:
-        return _haar_cascade
+def _get_thread_mediapipe():
+    if not _ensure_mediapipe_available():
+        return None, None
 
+    holder = getattr(_thread_local, "mp_holder", None)
+    if holder is None or holder.mesh is None or holder.detection is None:
+        mesh = None
+        detection = None
+        try:
+            mesh = _mp_module.solutions.face_mesh.FaceMesh(
+                static_image_mode=True,
+                max_num_faces=2,
+                refine_landmarks=True,
+                min_detection_confidence=0.45,
+            )
+            detection = _mp_module.solutions.face_detection.FaceDetection(
+                model_selection=0,
+                min_detection_confidence=0.4,
+            )
+            holder = _MediaPipeHolder(mesh, detection)
+            _thread_local.mp_holder = holder
+        except Exception as exc:
+            for graph in (mesh, detection):
+                if graph is not None:
+                    try:
+                        graph.close()
+                    except Exception:
+                        pass
+            logger.warning("Worker-thread MediaPipe init failed (%s); falling back to Haar", exc)
+            return None, None
+    return holder.mesh, holder.detection
+
+
+def _get_thread_haar():
+    cascade = getattr(_thread_local, "haar_cascade", None)
+    if cascade is not None:
+        return cascade
+
+    if not hasattr(cv2, "CascadeClassifier"):
+        logger.warning("OpenCV build lacks CascadeClassifier; Haar face fallback unavailable")
+        return None
+
+    haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", None)
     cascade_file = HAAR_PATH if os.path.exists(HAAR_PATH) else (
-        cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        os.path.join(haar_dir, "haarcascade_frontalface_default.xml") if haar_dir else ""
     )
+    if not cascade_file or not os.path.exists(cascade_file):
+        logger.warning("Haar cascade file not found at %s", cascade_file)
+        return None
+
     cascade = cv2.CascadeClassifier(cascade_file)
     if cascade.empty():
         logger.warning("Failed to load Haar cascade from %s", cascade_file)
         return None
-    _haar_cascade = cascade
-    return _haar_cascade
+    _thread_local.haar_cascade = cascade
+    return cascade
 
 
 def get_face_detector_status():
@@ -76,6 +190,8 @@ def get_face_detector_status():
     if _mediapipe_available is True:
         return "mediapipe"
     if _mediapipe_available is False:
+        return "opencv_haar_fallback"
+    if importlib.util.find_spec("mediapipe") is None:
         return "opencv_haar_fallback"
     return "lazy_ready"
 
@@ -105,16 +221,20 @@ def analyze_head_direction(landmarks, yaw_threshold=None):
 
 
 # --------------------------------------------------
-# VERTICAL HEAD PITCH ANALYSIS (LOOKING_DOWN via normalized ratio + 3D solvePnP)
+# VERTICAL HEAD PITCH ANALYSIS (Normalized ratio + 3D solvePnP)
 # --------------------------------------------------
+# Canonical 3D face landmarks in a right-handed OpenCV camera coordinate frame
+# when facing straight at the camera (+X right, +Y down, +Z deeper from camera).
+# Calibrated to anthropomorphic / MediaPipe neutral face proportions so a
+# straight-ahead face yields ~0 deg pitch and tilting chin down yields positive pitch.
 _MODEL_POINTS_3D = np.array(
     [
         (0.0, 0.0, 0.0),          # Nose tip (1)
-        (0.0, 63.6, 12.5),        # Chin (152)
-        (-43.3, -32.7, 26.0),     # Left eye outer corner (33)
-        (43.3, -32.7, 26.0),      # Right eye outer corner (263)
-        (-28.9, 28.9, 24.1),      # Left mouth corner (61)
-        (28.9, 28.9, 24.1),       # Right mouth corner (291)
+        (0.0, 56.0, 14.0),        # Chin (152)
+        (-44.0, -36.0, 26.0),     # Left eye outer corner (33)
+        (44.0, -36.0, 26.0),      # Right eye outer corner (263)
+        (-28.0, 25.0, 22.0),      # Left mouth corner (61)
+        (28.0, 25.0, 22.0),       # Right mouth corner (291)
     ],
     dtype=np.float64,
 )
@@ -144,24 +264,31 @@ def _estimate_pitch_degrees_pnp(landmarks, frame_shape):
             dtype=np.float64,
         )
         dist_coeffs = np.zeros((4, 1), dtype=np.float64)
-        ok, rvec, _ = cv2.solvePnP(
+
+        # Initialize in front of the camera (+Z) so iterative PnP never flips
+        # into the behind-the-camera mirror basin (tz < 0, roll ~ +/-180 deg).
+        rvec_init = np.zeros((3, 1), dtype=np.float64)
+        tvec_init = np.array([[0.0], [0.0], [500.0]], dtype=np.float64)
+        ok, rvec, tvec = cv2.solvePnP(
             _MODEL_POINTS_3D,
             image_points,
             cam_matrix,
             dist_coeffs,
+            rvec=rvec_init,
+            tvec=tvec_init,
+            useExtrinsicGuess=True,
             flags=cv2.SOLVEPNP_ITERATIVE,
         )
-        if not ok:
+        if not ok or float(tvec[2, 0]) <= 0.0:
             return None
+
         rmat, _ = cv2.Rodrigues(rvec)
-        angles, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
-        pitch_deg = float(angles[0])
-        # Wrap near +/-180 deg back around 0 so front-facing tilts stay small
-        if pitch_deg > 90.0:
-            pitch_deg -= 180.0
-        elif pitch_deg < -90.0:
-            pitch_deg += 180.0
-        return pitch_deg
+        if float(rmat[2, 2]) <= 0.0:
+            return None
+        pitch_deg = math.degrees(
+            math.atan2(-float(rmat[1, 2]), math.hypot(float(rmat[0, 2]), float(rmat[2, 2])))
+        )
+        return pitch_deg if math.isfinite(pitch_deg) else None
     except Exception:
         return None
 
@@ -191,7 +318,7 @@ def analyze_head_pitch(landmarks, frame_shape=None, pitch_down_deg=None, ratio_t
     if vertical_ratio >= max_ratio:
         return "DOWN", "LOOKING_DOWN"
 
-    # Secondary check using 3D pose (+pitch_deg = eyes closer / chin back = LOOKING_DOWN)
+    # Secondary check using 3D pose (+pitch_deg = chin down / forehead forward = LOOKING_DOWN)
     pitch_deg = _estimate_pitch_degrees_pnp(landmarks, frame_shape)
     if pitch_deg is not None and pitch_deg >= abs(max_deg) and vertical_ratio >= 0.45:
         return "DOWN", "LOOKING_DOWN"
@@ -241,10 +368,206 @@ def analyze_eye_gaze(landmarks, left_threshold=None, right_threshold=None):
 
 
 # --------------------------------------------------
+# EYE ASPECT RATIO & MULTI-FRAME ANTI-SPOOFING / LIVENESS
+# --------------------------------------------------
+def _lm_distance(landmarks, idx_a, idx_b, scale_x=1.0, scale_y=1.0):
+    dx = (landmarks[idx_a].x - landmarks[idx_b].x) * scale_x
+    dy = (landmarks[idx_a].y - landmarks[idx_b].y) * scale_y
+    return math.hypot(dx, dy)
+
+
+def _single_eye_ear(landmarks, indices, scale_x=1.0, scale_y=1.0):
+    p1, p2, p3, p4, p5, p6 = indices
+    horiz = _lm_distance(landmarks, p1, p4, scale_x, scale_y)
+    if horiz <= 1e-6:
+        return None
+    vert1 = _lm_distance(landmarks, p2, p6, scale_x, scale_y)
+    vert2 = _lm_distance(landmarks, p3, p5, scale_x, scale_y)
+    return (vert1 + vert2) / (2.0 * horiz)
+
+
+def compute_eye_aspect_ratio(landmarks, frame_shape=None):
+    """
+    Compute mean Eye Aspect Ratio (EAR) across both eyes using MediaPipe's
+    6-point eye landmarks. Open eyes typically yield ~0.25-0.35; blinks dip < 0.20.
+    """
+    if landmarks is None or len(landmarks) <= max(_LEFT_EYE_EAR_IDX):
+        return None
+
+    scale_x = 1.0
+    scale_y = 1.0
+    if frame_shape is not None and len(frame_shape) >= 2:
+        h, w = frame_shape[:2]
+        if w > 0 and h > 0:
+            scale_x = float(w)
+            scale_y = float(h)
+
+    ears = []
+    for eye_idx in (_RIGHT_EYE_EAR_IDX, _LEFT_EYE_EAR_IDX):
+        ear = _single_eye_ear(landmarks, eye_idx, scale_x=scale_x, scale_y=scale_y)
+        if ear is not None and math.isfinite(ear):
+            ears.append(ear)
+
+    if not ears:
+        return None
+    return float(sum(ears) / len(ears))
+
+
+def _compute_landmark_motion(valid_landmarks):
+    """Measure scale-normalized facial micro-movement (translation + 3D parallax) across frames."""
+    poses = []
+    for lms in valid_landmarks:
+        iod = math.hypot(lms[263].x - lms[33].x, lms[263].y - lms[33].y)
+        if iod <= 1e-4:
+            continue
+        eye_mid_x = (lms[33].x + lms[263].x) / 2.0
+        eye_mid_y = (lms[33].y + lms[263].y) / 2.0
+        nose_x, nose_y = lms[1].x, lms[1].y
+        rel_nose_x = (nose_x - eye_mid_x) / iod
+        rel_nose_y = (nose_y - eye_mid_y) / iod
+        poses.append((nose_x, nose_y, rel_nose_x, rel_nose_y, iod))
+
+    if len(poses) < 2:
+        return 0.0
+
+    shifts = []
+    # Check both consecutive steps and start-to-end span so smooth gradual motion counts.
+    pairs = [(i - 1, i) for i in range(1, len(poses))]
+    if len(poses) > 2:
+        pairs.append((0, len(poses) - 1))
+
+    for i, j in pairs:
+        nx1, ny1, rx1, ry1, iod1 = poses[i]
+        nx2, ny2, rx2, ry2, iod2 = poses[j]
+        mean_iod = max(1e-4, (iod1 + iod2) / 2.0)
+        trans_shift = math.hypot(nx2 - nx1, ny2 - ny1) / mean_iod
+        parallax_shift = math.hypot(rx2 - rx1, ry2 - ry1)
+        shifts.append(max(trans_shift, parallax_shift))
+
+    return float(max(shifts)) if shifts else 0.0
+
+
+def check_enrollment_liveness(frames, face_crops, landmarks_list=None):
+    """
+    Evaluate multi-frame enrollment frames for anti-spoofing / replay resistance.
+
+    Checks:
+      1. Inter-frame normalized pixel Mean Absolute Difference (MAD) across cropped faces
+         to reject static photos / frozen virtual camera replays (MAD < 0.8).
+      2. When MediaPipe landmarks are available across >= 2 frames, checks for natural
+         micro-movement (nose/eye shift) and/or EAR blink dips to score liveness in [0, 1].
+    """
+    valid_crops = [c for c in (face_crops or []) if c is not None and getattr(c, "size", 0) > 0]
+    if len(valid_crops) < 2:
+        return {
+            "passed": False,
+            "mode": "single_frame",
+            "liveness_score": 0.0,
+            "frames_checked": len(valid_crops),
+            "mean_frame_diff": 0.0,
+            "blink_detected": False,
+            "motion_detected": False,
+            "reason": "Single frame provided; multi-frame liveness not verified.",
+        }
+
+    # Normalize all cropped faces to a shared grayscale grid and compute pairwise MAD
+    canonical_grays = []
+    for crop in valid_crops:
+        gray = _to_gray(crop)
+        resized = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        canonical_grays.append(resized)
+
+    pair_mads = [
+        float(np.mean(np.abs(canonical_grays[i] - canonical_grays[i - 1])))
+        for i in range(1, len(canonical_grays))
+    ]
+    mean_mad = float(np.mean(pair_mads))
+
+    if mean_mad < LIVENESS_MIN_MAD:
+        score = round(max(0.0, min(0.25, mean_mad / 3.2)), 3)
+        return {
+            "passed": False,
+            "mode": "multi_frame",
+            "liveness_score": score,
+            "frames_checked": len(valid_crops),
+            "mean_frame_diff": round(mean_mad, 3),
+            "blink_detected": False,
+            "motion_detected": False,
+            "reason": "Static or replayed image detected. Move slightly or blink naturally during verification.",
+        }
+
+    valid_lms = [
+        lm for lm in (landmarks_list or [])
+        if lm is not None and len(lm) > max(_LEFT_EYE_EAR_IDX)
+    ]
+
+    if len(valid_lms) >= 2:
+        ref_shape = None
+        if frames:
+            for f in frames:
+                if f is not None and getattr(f, "size", 0) > 0:
+                    ref_shape = f.shape
+                    break
+
+        ears = [compute_eye_aspect_ratio(lm, frame_shape=ref_shape) for lm in valid_lms]
+        ears = [e for e in ears if e is not None]
+        ear_range = (max(ears) - min(ears)) if len(ears) >= 2 else 0.0
+        ear_min = min(ears) if ears else 1.0
+        ear_max = max(ears) if ears else 0.0
+        blink_detected = bool(
+            ear_range >= LIVENESS_MIN_EAR_RANGE or (ear_min < 0.21 and ear_max >= 0.24)
+        )
+
+        landmark_shift = _compute_landmark_motion(valid_lms)
+        motion_detected = bool(landmark_shift >= LIVENESS_MIN_LANDMARK_SHIFT)
+
+        pixel_comp = min(1.0, mean_mad / 6.0) * 0.45
+        motion_comp = min(1.0, landmark_shift / 0.04) * 0.35
+        blink_comp = 0.20 if blink_detected else min(1.0, ear_range / LIVENESS_MIN_EAR_RANGE) * 0.15
+        liveness_score = round(min(1.0, pixel_comp + motion_comp + blink_comp), 3)
+
+        if blink_detected or motion_detected or mean_mad >= 2.0:
+            return {
+                "passed": True,
+                "mode": "multi_frame",
+                "liveness_score": liveness_score,
+                "frames_checked": len(valid_crops),
+                "mean_frame_diff": round(mean_mad, 3),
+                "blink_detected": blink_detected,
+                "motion_detected": motion_detected,
+                "reason": None,
+            }
+
+        return {
+            "passed": False,
+            "mode": "multi_frame",
+            "liveness_score": liveness_score,
+            "frames_checked": len(valid_crops),
+            "mean_frame_diff": round(mean_mad, 3),
+            "blink_detected": False,
+            "motion_detected": False,
+            "reason": "Insufficient facial motion detected. Blink or move slightly during verification.",
+        }
+
+    # Haar / FaceDetection fallback without dense MediaPipe landmarks
+    liveness_score = round(min(1.0, 0.40 + 0.60 * min(1.0, (mean_mad - LIVENESS_MIN_MAD) / 7.2)), 3)
+    return {
+        "passed": True,
+        "mode": "multi_frame",
+        "liveness_score": liveness_score,
+        "frames_checked": len(valid_crops),
+        "mean_frame_diff": round(mean_mad, 3),
+        "blink_detected": False,
+        "motion_detected": True,
+        "reason": None,
+    }
+
+
+# --------------------------------------------------
 # UNIFIED EYE-ALIGNED FACE CROP (Same framing for enrollment & live checks)
 # --------------------------------------------------
 def _align_and_crop_face(frame, landmarks, padding=0.15):
-    h, w, _ = frame.shape
+    h, w = frame.shape[:2]
     xs = [lm.x * w for lm in landmarks]
     ys = [lm.y * h for lm in landmarks]
 
@@ -303,13 +626,16 @@ def assess_face_quality(face_img):
     """Return a short actionable warning string if brightness/glare/blur may hurt verification."""
     if face_img is None or getattr(face_img, "size", 0) == 0:
         return "Unable to read face region."
-    gray = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY)
+    gray = _to_gray(face_img)
     mean_brightness = float(np.mean(gray))
     if mean_brightness < 45.0:
         return "Lighting is too dark. Face a light source and try again."
     glare_ratio = float(np.mean(gray >= 245))
     if glare_ratio > 0.12:
         return "Strong glare detected (common with glasses). Tilt slightly away from the screen or lamp."
+    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if lap_var < BLUR_LAPLACIAN_THRESHOLD:
+        return "Image is too blurry. Hold steady and ensure the camera is in focus."
     return None
 
 
@@ -330,8 +656,8 @@ def normalize_frame(frame, max_width=MAX_FRAME_WIDTH):
 
 
 def _haar_detect_faces(frame):
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    cascade = _ensure_haar_locked()
+    gray = _to_gray(frame)
+    cascade = _get_thread_haar()
     if cascade is None:
         return []
     faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(48, 48))
@@ -355,17 +681,13 @@ def analyze_face(frame, return_crop=False):
         }
 
     frame = normalize_frame(frame)
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mesh, _ = _get_thread_mediapipe()
 
-    with _mp_lock:
-        if _ensure_mediapipe_locked():
-            result = _face_mesh.process(rgb)
-            multi_landmarks = result.multi_face_landmarks
-        else:
-            multi_landmarks = None
-            haar_faces = _haar_detect_faces(frame)
+    if mesh is not None:
+        rgb = _to_rgb(frame)
+        result = mesh.process(rgb)
+        multi_landmarks = result.multi_face_landmarks
 
-    if _mediapipe_available:
         if not multi_landmarks:
             return {
                 "faces": 0,
@@ -410,11 +732,14 @@ def analyze_face(frame, return_crop=False):
         }
 
     # OpenCV Haar Cascade fallback when MediaPipe is not installed
+    haar_faces = _haar_detect_faces(frame)
     num_faces = len(haar_faces)
     if num_faces == 0:
         return {
             "faces": 0,
             "direction": "NONE",
+            "pitch": "NONE",
+            "pitch_event": None,
             "event": "NO_FACE",
             "gaze": "NONE",
             "gaze_event": None,
@@ -424,6 +749,8 @@ def analyze_face(frame, return_crop=False):
         return {
             "faces": num_faces,
             "direction": "MULTIPLE",
+            "pitch": "NONE",
+            "pitch_event": None,
             "event": "MULTIPLE_FACES",
             "gaze": "NONE",
             "gaze_event": None,
@@ -448,38 +775,37 @@ def analyze_face(frame, return_crop=False):
 # UNIFIED FACE EXTRACTION (Registration / /capture-face)
 # Uses FaceMesh first (glasses-friendly, matches live monitoring) with FaceDetection fallback.
 # --------------------------------------------------
-def extract_face(frame):
+def extract_face(frame, return_landmarks=False):
     frame = normalize_frame(frame)
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mesh, detection = _get_thread_mediapipe()
 
-    with _mp_lock:
-        if _ensure_mediapipe_locked():
-            mesh_results = _face_mesh.process(rgb)
-            multi_landmarks = mesh_results.multi_face_landmarks
-            detections = None
-            if not multi_landmarks:
-                detection_results = _face_detection.process(rgb)
-                detections = detection_results.detections
-        else:
-            multi_landmarks = None
-            detections = None
-            haar_faces = _haar_detect_faces(frame)
+    def _ret(face_img, count, quality_hint, landmarks=None):
+        if return_landmarks:
+            return face_img, count, quality_hint, landmarks
+        return face_img, count, quality_hint
 
-    if _mediapipe_available:
+    if mesh is not None:
+        rgb = _to_rgb(frame)
+        mesh_results = mesh.process(rgb)
+        multi_landmarks = mesh_results.multi_face_landmarks
+
         if multi_landmarks:
             if len(multi_landmarks) > 1:
-                return None, len(multi_landmarks), None
-            face_img = _align_and_crop_face(frame, multi_landmarks[0].landmark, padding=0.15)
+                return _ret(None, len(multi_landmarks), None)
+            landmarks = multi_landmarks[0].landmark
+            face_img = _align_and_crop_face(frame, landmarks, padding=0.15)
             if face_img is None or face_img.size == 0:
-                return None, 0, None
-            return face_img, 1, assess_face_quality(face_img)
+                return _ret(None, 0, None)
+            return _ret(face_img, 1, assess_face_quality(face_img), landmarks)
 
+        detection_results = detection.process(rgb) if detection is not None else None
+        detections = detection_results.detections if detection_results is not None else None
         if not detections:
-            return None, 0, None
+            return _ret(None, 0, None)
         if len(detections) > 1:
-            return None, len(detections), None
+            return _ret(None, len(detections), None)
 
-        h, w, _ = frame.shape
+        h, w = frame.shape[:2]
         bbox = detections[0].location_data.relative_bounding_box
         x1 = bbox.xmin * w
         y1 = bbox.ymin * h
@@ -487,16 +813,17 @@ def extract_face(frame):
         y2 = (bbox.ymin + bbox.height) * h
         face_img = _crop_padded_bbox(frame, x1, y1, x2, y2, padding=0.15)
         if face_img is None or face_img.size == 0:
-            return None, 0, None
-        return face_img, 1, assess_face_quality(face_img)
+            return _ret(None, 0, None)
+        return _ret(face_img, 1, assess_face_quality(face_img), None)
 
+    haar_faces = _haar_detect_faces(frame)
     if len(haar_faces) == 0:
-        return None, 0, None
+        return _ret(None, 0, None)
     if len(haar_faces) > 1:
-        return None, len(haar_faces), None
+        return _ret(None, len(haar_faces), None)
 
     x, y, bw, bh = haar_faces[0]
     face_img = _crop_padded_bbox(frame, x, y, x + bw, y + bh, padding=0.15)
     if face_img is None or face_img.size == 0:
-        return None, 0, None
-    return face_img, 1, assess_face_quality(face_img)
+        return _ret(None, 0, None)
+    return _ret(face_img, 1, assess_face_quality(face_img), None)

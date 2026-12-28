@@ -92,21 +92,23 @@ class ScoringAndExamServiceTests(unittest.TestCase):
 
 class StateStoreAndAuthTests(unittest.TestCase):
     def test_jwt_roundtrip_and_expiry(self):
+        test_secret = "super-secret-test-key-at-least-32-bytes"
+        wrong_secret = "wrong-secret-test-key-at-least-32-bytes"
         token = create_access_token(
-            1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=1
+            1, "alice@example.com", "student", secret_key=test_secret, expires_minutes=1
         )
-        claims = decode_access_token(token, secret_key="super-secret-test-key")
+        claims = decode_access_token(token, secret_key=test_secret)
         self.assertEqual(claims["email"], "alice@example.com")
         self.assertEqual(claims["role"], "student")
 
         with self.assertRaises(AuthError):
-            decode_access_token(token, secret_key="wrong-key")
+            decode_access_token(token, secret_key=wrong_secret)
 
         expired = create_access_token(
-            1, "alice@example.com", "student", secret_key="super-secret-test-key", expires_minutes=-1
+            1, "alice@example.com", "student", secret_key=test_secret, expires_minutes=-1
         )
         with self.assertRaises(AuthError):
-            decode_access_token(expired, secret_key="super-secret-test-key")
+            decode_access_token(expired, secret_key=test_secret)
 
     def test_in_memory_state_store_cooldown_and_bounds(self):
         store = InMemoryStateStore(ttl_seconds=60, max_entries=2)
@@ -248,11 +250,14 @@ class StateStoreAndAuthTests(unittest.TestCase):
 class ProctoringStateMachineTests(unittest.TestCase):
     def setUp(self):
         self.aid = 999001
-        ps.clear_attempt_state(self.aid)
+        self._store = InMemoryStateStore(ttl_seconds=300, max_entries=50)
+        self._store_patcher = patch.object(ps, "state_store", self._store)
+        self._store_patcher.start()
         self.frame = np.zeros((240, 320, 3), dtype=np.uint8)
 
     def tearDown(self):
-        ps.clear_attempt_state(self.aid)
+        self._store.clear_attempt(self.aid)
+        self._store_patcher.stop()
 
     def _run_sequence(self, steps):
         logged = []
@@ -263,6 +268,7 @@ class ProctoringStateMachineTests(unittest.TestCase):
             return {"status": None, "warning": "WARNING", "cheating_score": 5}
 
         with (
+            patch.object(ps, "flush_attempt_telemetry"),
             patch.object(ps, "touch_heartbeat"),
             patch.object(ps, "increment_frames_analyzed"),
             patch.object(ps, "get_face_embedding", return_value=None),
@@ -378,6 +384,7 @@ class ProctoringStateMachineTests(unittest.TestCase):
             return {"status": None, "warning": "WARNING_YELLOW", "cheating_score": 8}
 
         with (
+            patch.object(ps, "flush_attempt_telemetry"),
             patch.object(ps, "touch_heartbeat"),
             patch.object(ps, "increment_frames_analyzed"),
             patch.object(ps, "get_face_embedding", return_value=ref),
@@ -405,6 +412,7 @@ class ProctoringStateMachineTests(unittest.TestCase):
             self.assertEqual(terminated, [self.aid])
 
 
+@unittest.skipUnless(os.environ.get("DATABASE_URL"), "Requires live DATABASE_URL")
 class LiveApiSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -688,6 +696,7 @@ class LiveApiSmokeTests(unittest.TestCase):
         self.assertIn("text/csv", rcsv.content_type)
 
         test_exam_id = "smoke_db_exam_temp"
+        review_attempt_id = None
         try:
             created = self.client.post(
                 "/admin/exams",
@@ -705,6 +714,22 @@ class LiveApiSmokeTests(unittest.TestCase):
             self.assertEqual(created.status_code, 201)
             self.assertEqual(created.get_json()["exam"]["question_count"], 1)
 
+            # Duplicate exam_id returns 409 EXAM_ALREADY_EXISTS
+            dup = self.client.post(
+                "/admin/exams",
+                json={
+                    "exam_id": test_exam_id,
+                    "title": "Duplicate Smoke Exam",
+                    "duration_seconds": 600,
+                    "questions": [
+                        {"question": "1 + 1 = ?", "options": ["1", "2"], "correct_index": 1},
+                    ],
+                },
+                headers=self.admin_headers,
+            )
+            self.assertEqual(dup.status_code, 409)
+            self.assertEqual(dup.get_json()["error"]["code"], "EXAM_ALREADY_EXISTS")
+
             listed = self.client.get("/admin/exams", headers=self.admin_headers)
             self.assertEqual(listed.status_code, 200)
             self.assertTrue(any(e["exam_id"] == test_exam_id for e in listed.get_json()["exams"]))
@@ -712,8 +737,61 @@ class LiveApiSmokeTests(unittest.TestCase):
             graded = grade_exam_answers(test_exam_id, {"0": 1})
             self.assertEqual(graded["correct"], 1)
             self.assertEqual(graded["percentage"], 100.0)
+
+            # PUT /admin/exams/<id> updates metadata & questions
+            updated = self.client.put(
+                f"/admin/exams/{test_exam_id}",
+                json={
+                    "title": "Updated Smoke Test Exam",
+                    "description": "Updated by smoke_test.py",
+                    "duration_seconds": 900,
+                    "is_active": True,
+                    "questions": [
+                        {"question": "3 + 3 = ?", "options": ["5", "6", "7"], "correct_index": 1},
+                        {"question": "5 + 5 = ?", "options": ["9", "10"], "correct_index": 1},
+                    ],
+                },
+                headers=self.admin_headers,
+            )
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(updated.get_json()["exam"]["title"], "Updated Smoke Test Exam")
+            self.assertEqual(updated.get_json()["exam"]["question_count"], 2)
+
+            # POST /admin/attempts/<id>/review updates attempt status & review note
+            started = self.client.post(
+                "/start-exam",
+                json={"exam_id": test_exam_id},
+                headers=self.student_headers,
+            )
+            self.assertEqual(started.status_code, 201)
+            review_attempt_id = started.get_json()["attempt_id"]
+            reviewed = self.client.post(
+                f"/admin/attempts/{review_attempt_id}/review",
+                json={"status": "COMPLETED", "review_note": "Cleared by smoke test"},
+                headers=self.admin_headers,
+            )
+            self.assertEqual(reviewed.status_code, 200)
+            rev_attempt = reviewed.get_json()["attempt"]
+            self.assertEqual(rev_attempt["status"], "COMPLETED")
+            self.assertEqual(rev_attempt["review_note"], "Cleared by smoke test")
+            self.assertEqual(rev_attempt["reviewed_by"], "admin@example.com")
+
+            # DELETE /admin/exams/<id> deactivates the exam
+            deleted = self.client.delete(
+                f"/admin/exams/{test_exam_id}",
+                headers=self.admin_headers,
+            )
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(deleted.get_json()["status"], "DEACTIVATED")
+            self.assertFalse(deleted.get_json()["is_active"])
         finally:
+            if review_attempt_id is not None:
+                ps.clear_attempt_state(review_attempt_id)
             with db_cursor(commit=True) as cur:
+                if review_attempt_id is not None:
+                    cur.execute("DELETE FROM submissions WHERE attempt_id = %s", (review_attempt_id,))
+                    cur.execute("DELETE FROM cheating_events WHERE attempt_id = %s", (review_attempt_id,))
+                    cur.execute("DELETE FROM exam_attempts WHERE id = %s", (review_attempt_id,))
                 cur.execute("DELETE FROM questions WHERE exam_id = %s", (test_exam_id,))
                 cur.execute("DELETE FROM exams WHERE id = %s", (test_exam_id,))
 

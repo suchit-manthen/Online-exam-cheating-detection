@@ -22,14 +22,16 @@ def analyze_frame():
     if not user_owns_attempt(owner["user_id"], owner["account_id"]):
         return api_error(403, "FORBIDDEN", "Access denied")
 
-    # Avoid wasting ML inference CPU on attempts that have already ended
-    if owner["status"] in ("TERMINATED", "COMPLETED"):
+    # Avoid wasting ML inference CPU on attempts that have already closed or been flagged
+    if owner["status"] in ("TERMINATED", "COMPLETED", "FLAGGED"):
         return jsonify({
             "faces_detected": 0,
             "direction": "NONE",
+            "pitch": "NONE",
             "gaze": "NONE",
             "phone_detected": False,
             "active_event": None,
+            "confirmed_event": None,
             "cheating_score": owner["cheating_score"],
             "status": owner["status"],
             "warning": None,

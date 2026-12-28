@@ -5,10 +5,32 @@ import {
   AlertTriangleIcon,
   ArrowLeftIcon,
   CheckCircleIcon,
+  ClipboardCheckIcon,
   RefreshIcon,
 } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
 import { apiRequest } from "../config/api";
+
+const REVIEW_DECISIONS = [
+  {
+    value: "COMPLETED",
+    title: "Clear False Positive",
+    subtitle: "Mark session as Completed and clear integrity hold.",
+    modifier: "review-option-card--completed",
+  },
+  {
+    value: "FLAGGED",
+    title: "Keep Flagged",
+    subtitle: "Retain Flagged status for secondary audit or follow-up.",
+    modifier: "review-option-card--flagged",
+  },
+  {
+    value: "TERMINATED",
+    title: "Confirm Violation",
+    subtitle: "Confirm academic integrity breach and mark Terminated.",
+    modifier: "review-option-card--terminated",
+  },
+];
 
 function formatTimestamp(iso) {
   if (!iso) return "—";
@@ -29,19 +51,32 @@ function formatDateTime(iso) {
   });
 }
 
-function getEventBadgeClass(type) {
+function getEventBadgeClass(rawType) {
+  const type = String(rawType || "");
   if (
     type === "PHONE_DETECTED" ||
     type === "MULTIPLE_FACES" ||
     type === "FACE_MISMATCH" ||
     type === "IDENTITY_MISMATCH_WARNING" ||
     type === "FULLSCREEN_TERMINATED" ||
+    type === "DEVTOOLS_OPEN" ||
     type.includes("COPY") ||
     type.includes("PASTE")
   ) {
     return "badge--terminated";
   }
-  if (type === "NO_FACE" || type.includes("FULLSCREEN") || type === "TAB_SWITCH" || type === "WINDOW_BLUR") {
+  if (
+    type === "NO_FACE" ||
+    type.startsWith("LOOKING_") ||
+    type.startsWith("GAZE_") ||
+    type === "TIME_LIMIT_EXCEEDED" ||
+    type === "LOW_TELEMETRY_COVERAGE" ||
+    type === "RIGHT_CLICK_ATTEMPT" ||
+    type === "PAGE_EXIT" ||
+    type.includes("FULLSCREEN") ||
+    type === "TAB_SWITCH" ||
+    type === "WINDOW_BLUR"
+  ) {
     return "badge--flagged";
   }
   return "badge--neutral";
@@ -54,6 +89,27 @@ function getAlertTone(status) {
   return "alert--success";
 }
 
+function formatEventDetailsSummary(details) {
+  if (!details || typeof details !== "object") return null;
+  const parts = [];
+  if (typeof details.distance === "number") {
+    parts.push(`d=${details.distance.toFixed(3)}`);
+  }
+  if (typeof details.confidence === "number") {
+    parts.push(`conf=${(details.confidence * 100).toFixed(0)}%`);
+  }
+  if (typeof details.pitch_deg === "number") {
+    parts.push(`pitch=${details.pitch_deg.toFixed(1)}°`);
+  }
+  if (
+    typeof details.frames_analyzed === "number" &&
+    typeof details.expected_min === "number"
+  ) {
+    parts.push(`${details.frames_analyzed}/${details.expected_min} frames`);
+  }
+  return parts.length > 0 ? parts.join(" • ") : null;
+}
+
 export default function AttemptDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -62,8 +118,20 @@ export default function AttemptDetails() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+
+  // Proctor Review & Override state
+  const [reviewStatus, setReviewStatus] = useState("FLAGGED");
+  const [reviewNote, setReviewNote] = useState("");
+  const reviewInitializedForIdRef = useRef(null);
+  const fetchSeqRef = useRef(0);
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [reviewNotice, setReviewNotice] = useState("");
+  const [reviewError, setReviewError] = useState("");
+
+  // Evidence Lightbox state
   const [selectedEvidence, setSelectedEvidence] = useState(null);
   const lightboxRef = useRef(null);
+  const backdropPressRef = useRef(false);
 
   useEffect(() => {
     const dialog = lightboxRef.current;
@@ -79,16 +147,45 @@ export default function AttemptDetails() {
     document.title = `Session #${id} Audit | SecureExam`;
   }, [id]);
 
+  useEffect(() => {
+    setLoading(true);
+    setReviewNotice("");
+    setReviewError("");
+    setSelectedEvidence(null);
+    reviewInitializedForIdRef.current = null;
+  }, [id]);
+
+  const syncReviewFormFromAttempt = useCallback(
+    (attemptObj, forceSync = false) => {
+      if (!attemptObj) return;
+      if (!forceSync && reviewInitializedForIdRef.current === String(id)) return;
+      const validDecision = ["COMPLETED", "FLAGGED", "TERMINATED"].includes(attemptObj.status)
+        ? attemptObj.status
+        : "FLAGGED";
+      setReviewStatus(validDecision);
+      setReviewNote(attemptObj.review_note || "");
+      reviewInitializedForIdRef.current = String(id);
+    },
+    [id]
+  );
+
   const fetchDetails = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, syncReview = false } = {}) => {
+      const reqSeq = fetchSeqRef.current + 1;
+      fetchSeqRef.current = reqSeq;
       if (!silent) setRefreshing(true);
       try {
         setError("");
         const json = await apiRequest(`/admin/attempt/${encodeURIComponent(id)}/details`, {
           onUnauthorized: () => navigate("/", { replace: true }),
         });
+        if (reqSeq !== fetchSeqRef.current) return;
         setData(json);
+        if (json?.attempt) {
+          syncReviewFormFromAttempt(json.attempt, syncReview);
+        }
       } catch (err) {
+        if (reqSeq !== fetchSeqRef.current) return;
         if (err.status === 403) {
           navigate("/", { replace: true });
           return;
@@ -96,24 +193,88 @@ export default function AttemptDetails() {
         setData(null);
         setError(err.message || "Unable to load attempt details.");
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [id, navigate]
+    [id, navigate, syncReviewFormFromAttempt]
   );
 
   useEffect(() => {
     fetchDetails({ silent: true });
   }, [fetchDetails]);
 
+  const handleSubmitReview = async (e) => {
+    e.preventDefault();
+    setSubmittingReview(true);
+    setReviewError("");
+    setReviewNotice("");
+
+    try {
+      const res = await apiRequest(`/admin/attempts/${encodeURIComponent(id)}/review`, {
+        method: "POST",
+        body: {
+          status: reviewStatus,
+          review_note: reviewNote.trim(),
+        },
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+
+      if (res?.attempt && Array.isArray(res?.events)) {
+        setData(res);
+        syncReviewFormFromAttempt(res.attempt, true);
+      } else {
+        if (res?.attempt) {
+          setData((prev) =>
+            prev ? { ...prev, attempt: { ...prev.attempt, ...res.attempt } } : prev
+          );
+        }
+        await fetchDetails({ silent: true, syncReview: true });
+      }
+
+      const decisionMeta = REVIEW_DECISIONS.find((d) => d.value === reviewStatus);
+      setReviewNotice(
+        `Proctor review saved: ${decisionMeta ? decisionMeta.title : reviewStatus}.`
+      );
+    } catch (err) {
+      if (err.status === 403) {
+        navigate("/", { replace: true });
+        return;
+      }
+      setReviewError(err.message || "Failed to save proctor review decision.");
+    } finally {
+      setSubmittingReview(false);
+    }
+  };
+
+  const isPointOutsideDialog = (e, dialog) => {
+    const r = dialog.getBoundingClientRect();
+    return (
+      e.clientX < r.left ||
+      e.clientX > r.right ||
+      e.clientY < r.top ||
+      e.clientY > r.bottom
+    );
+  };
+
   if (loading) {
     return (
       <div className="page-shell">
         <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
-        <main className="container container--narrow" style={{ textAlign: "center", paddingBlock: "4rem" }}>
-          <span className="spinner" style={{ width: 26, height: 26, color: "var(--primary)", display: "inline-block" }} aria-hidden="true" />
-          <p style={{ color: "var(--text-muted)", marginTop: "0.75rem" }}>Loading session audit...</p>
+        <main
+          className="container container--narrow"
+          style={{ textAlign: "center", paddingBlock: "4rem" }}
+        >
+          <span
+            className="spinner"
+            style={{ width: 26, height: 26, color: "var(--primary)", display: "inline-block" }}
+            aria-hidden="true"
+          />
+          <p style={{ color: "var(--text-muted)", marginTop: "0.75rem" }}>
+            Loading session audit...
+          </p>
         </main>
       </div>
     );
@@ -129,7 +290,13 @@ export default function AttemptDetails() {
               <AlertTriangleIcon size={26} />
             </div>
             <h1 style={{ fontSize: "1.25rem", margin: "0 0 0.5rem" }}>Attempt Not Found</h1>
-            <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem", margin: "0 0 1.25rem" }}>
+            <p
+              style={{
+                color: "var(--text-secondary)",
+                fontSize: "0.9rem",
+                margin: "0 0 1.25rem",
+              }}
+            >
               {error || `Exam session #${id} could not be found.`}
             </p>
             <Link to="/admin" className="btn btn--primary">
@@ -142,8 +309,13 @@ export default function AttemptDetails() {
     );
   }
 
-  const { attempt, events } = data;
+  const { attempt, events = [] } = data;
   const eventCounts = attempt.event_counts ? Object.entries(attempt.event_counts) : [];
+  const framesAnalyzed = Number(attempt.frames_analyzed ?? 0);
+  const livenessVerified = Boolean(attempt.liveness_verified);
+  const hasPriorReview = Boolean(
+    attempt.reviewed_by || attempt.reviewed_at || attempt.review_note
+  );
   let runningScore = 0;
 
   return (
@@ -165,12 +337,14 @@ export default function AttemptDetails() {
           <div>
             <h1 className="page-title">Session #{attempt.attempt_id} Audit</h1>
             <p className="page-subtitle">
-              Candidate <strong>{attempt.user_id}</strong> • Exam <span className="mono">{attempt.exam_id}</span>
+              Candidate <strong>{attempt.user_id}</strong> • Exam{" "}
+              <span className="mono">{attempt.exam_id}</span>
             </p>
           </div>
 
           <div className="header-actions">
             <StatusBadge status={attempt.status} />
+            {hasPriorReview && <span className="badge badge--reviewed">Reviewed</span>}
             <button
               type="button"
               className="btn btn--secondary btn--sm no-print"
@@ -191,16 +365,29 @@ export default function AttemptDetails() {
         </div>
 
         {/* SUMMARY BANNER */}
-        <div className={`alert ${getAlertTone(attempt.status)}`} style={{ marginBottom: "1.5rem", flexDirection: "column" }}>
+        <div
+          className={`alert ${getAlertTone(attempt.status)}`}
+          style={{ marginBottom: "1.5rem", flexDirection: "column" }}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontWeight: 600 }}>
-            {attempt.status === "COMPLETED" ? <CheckCircleIcon size={18} /> : <AlertTriangleIcon size={18} />}
+            {attempt.status === "COMPLETED" ? (
+              <CheckCircleIcon size={18} />
+            ) : (
+              <AlertTriangleIcon size={18} />
+            )}
             <span>{attempt.flag_reason || "No summary available."}</span>
           </div>
 
           {eventCounts.length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.5rem" }}>
+            <div
+              style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.5rem" }}
+            >
               {eventCounts.map(([evt, count]) => (
-                <span key={evt} className="badge badge--neutral mono" style={{ background: "rgba(255,255,255,0.85)" }}>
+                <span
+                  key={evt}
+                  className="badge badge--neutral mono"
+                  style={{ background: "rgba(255,255,255,0.85)" }}
+                >
                   {evt.replace(/_/g, " ")} ×{count}
                 </span>
               ))}
@@ -208,15 +395,19 @@ export default function AttemptDetails() {
           )}
         </div>
 
-        {/* METADATA CARDS */}
+        {/* METADATA & TELEMETRY CARDS */}
         <section className="kpi-grid" aria-label="Session summary metrics">
           <div className="card kpi-card">
             <p className="kpi-label">Academic Score</p>
             <p className="kpi-value mono">
-              {attempt.submission ? `${attempt.submission.score}/${attempt.submission.total_questions}` : "—"}
+              {attempt.submission
+                ? `${attempt.submission.score}/${attempt.submission.total_questions}`
+                : "—"}
             </p>
             <span className="kpi-meta">
-              {attempt.submission ? `${attempt.submission.percentage}% correct` : "Not submitted"}
+              {attempt.submission
+                ? `${attempt.submission.percentage}% correct`
+                : "Not submitted"}
             </span>
           </div>
 
@@ -235,26 +426,210 @@ export default function AttemptDetails() {
             >
               {attempt.cheating_score} pts
             </p>
-            <span className="kpi-meta">{attempt.event_count} total event{attempt.event_count === 1 ? "" : "s"}</span>
+            <span className="kpi-meta">
+              {attempt.event_count} total event{attempt.event_count === 1 ? "" : "s"}
+            </span>
           </div>
 
           <div className="card kpi-card">
-            <p className="kpi-label">Identity Check</p>
-            <p className="kpi-value" style={{ fontSize: "1.25rem" }}>
-              {attempt.face_registered ? "Verified" : "Not Registered"}
+            <p className="kpi-label">Identity &amp; Liveness</p>
+            <p className="kpi-value" style={{ fontSize: "1.15rem" }}>
+              {attempt.face_registered ? "Face Registered" : "Not Registered"}
             </p>
-            <span className="kpi-meta">Reference face embedding</span>
+            <div className="session-meta-chips">
+              <span
+                className={`badge ${
+                  livenessVerified ? "badge--completed" : "badge--neutral"
+                }`}
+              >
+                {livenessVerified ? "Liveness Verified" : "Liveness Unverified"}
+              </span>
+            </div>
+          </div>
+
+          <div className="card kpi-card">
+            <p className="kpi-label">Telemetry Coverage</p>
+            <p
+              className="kpi-value mono"
+              style={{
+                fontSize: "1.375rem",
+                color:
+                  attempt.status !== "ONGOING" && framesAnalyzed === 0
+                    ? "var(--warning)"
+                    : "var(--text-primary)",
+              }}
+            >
+              {framesAnalyzed} frame{framesAnalyzed === 1 ? "" : "s"}
+            </p>
+            <span className="kpi-meta">
+              {framesAnalyzed > 0 ? "Webcam frames analyzed" : "No webcam frames recorded"}
+            </span>
           </div>
 
           <div className="card kpi-card">
             <p className="kpi-label">Session Window</p>
-            <p className="kpi-value" style={{ fontSize: "1rem", lineHeight: 1.4 }}>
+            <p className="kpi-value" style={{ fontSize: "0.95rem", lineHeight: 1.4 }}>
               {formatDateTime(attempt.started_at)}
             </p>
             <span className="kpi-meta">
-              {attempt.ended_at ? `Ended ${formatDateTime(attempt.ended_at)}` : "Session still open"}
+              {attempt.ended_at
+                ? `Ended ${formatDateTime(attempt.ended_at)}`
+                : "Session still open"}
             </span>
           </div>
+        </section>
+
+        {/* PROCTOR REVIEW AUDIT TRAIL (VISIBLE IN PRINT & SCREEN) + INTERACTIVE OVERRIDE PANEL */}
+        <section
+          className={`card review-panel ${hasPriorReview ? "" : "no-print"}`}
+          aria-labelledby="proctor-review-heading"
+        >
+          <div className="review-panel-header">
+            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+              <span style={{ color: "var(--primary)", display: "inline-flex" }}>
+                <ClipboardCheckIcon size={20} />
+              </span>
+              <div>
+                <h2 id="proctor-review-heading" style={{ fontSize: "1.0625rem", margin: 0 }}>
+                  Proctor Review &amp; Override
+                </h2>
+                <p
+                  className="no-print"
+                  style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}
+                >
+                  Adjudicate flagged or disputed attempts with an auditable decision and note.
+                </p>
+              </div>
+            </div>
+            <StatusBadge status={attempt.status} />
+          </div>
+
+          {hasPriorReview && (
+            <div className="review-audit-trail" role="region" aria-label="Prior reviewer audit trail">
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem 1rem" }}>
+                <span>
+                  <strong>Reviewed by:</strong> {attempt.reviewed_by || "Admin"}
+                </span>
+                {attempt.reviewed_at && (
+                  <span>
+                    <strong>Timestamp:</strong> {formatDateTime(attempt.reviewed_at)}
+                  </span>
+                )}
+              </div>
+              {attempt.review_note && (
+                <p style={{ margin: "0.25rem 0 0", color: "var(--text-primary)" }}>
+                  <strong>Note:</strong> {attempt.review_note}
+                </p>
+              )}
+            </div>
+          )}
+
+          <form onSubmit={handleSubmitReview} className="no-print">
+            {reviewNotice && (
+              <div
+                className="alert alert--success"
+                role="status"
+                style={{ marginBottom: "0.875rem" }}
+              >
+                <CheckCircleIcon size={18} />
+                <span>{reviewNotice}</span>
+              </div>
+            )}
+
+            {reviewError && (
+              <div
+                className="alert alert--error"
+                role="alert"
+                style={{ marginBottom: "0.875rem" }}
+              >
+                <AlertTriangleIcon size={18} />
+                <span>{reviewError}</span>
+              </div>
+            )}
+
+            {attempt.status === "ONGOING" && (
+              <div
+                className="alert alert--warning"
+                style={{ marginBottom: "0.875rem", fontSize: "0.8125rem" }}
+              >
+                <AlertTriangleIcon size={16} />
+                <span>
+                  This session is currently <strong>ONGOING</strong>. Saving a proctor decision
+                  will override its active status immediately.
+                </span>
+              </div>
+            )}
+
+            <fieldset className="review-options-grid">
+              <legend className="visually-hidden">Choose final session status</legend>
+              {REVIEW_DECISIONS.map((opt) => {
+                const selected = reviewStatus === opt.value;
+                return (
+                  <label
+                    key={opt.value}
+                    className={`review-option-card ${opt.modifier} ${
+                      selected ? "review-option-card--selected" : ""
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="proctor-review-status"
+                      value={opt.value}
+                      checked={selected}
+                      onChange={() => setReviewStatus(opt.value)}
+                      style={{ marginTop: 3, flexShrink: 0 }}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 700,
+                          fontSize: "0.875rem",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {opt.title}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: "0.78rem",
+                          color: "var(--text-secondary)",
+                          marginTop: 2,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {opt.subtitle}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </fieldset>
+
+            <div className="form-field" style={{ marginBlockEnd: "0.875rem" }}>
+              <label htmlFor="proctor-review-note" className="form-label">
+                Reviewer Note &amp; Audit Justification
+              </label>
+              <textarea
+                id="proctor-review-note"
+                className="form-textarea"
+                rows={3}
+                maxLength={1000}
+                placeholder="Document your findings (e.g. verified brief camera glare, confirmed unauthorized phone in frame)..."
+                value={reviewNote}
+                onChange={(e) => setReviewNote(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.625rem" }}>
+              <button
+                type="submit"
+                className="btn btn--primary"
+                disabled={submittingReview}
+              >
+                {submittingReview ? "Saving Decision..." : "Save Review Decision"}
+              </button>
+            </div>
+          </form>
         </section>
 
         {/* CHRONOLOGICAL EVENT TIMELINE */}
@@ -263,7 +638,12 @@ export default function AttemptDetails() {
             Chronological Integrity Log
           </h2>
 
-          <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="timeline-table-caption">
+          <div
+            className="table-wrapper"
+            tabIndex={0}
+            role="region"
+            aria-labelledby="timeline-table-caption"
+          >
             <table className="data-table data-table--responsive">
               <caption id="timeline-table-caption">
                 Recorded proctoring events for session #{attempt.attempt_id}
@@ -282,45 +662,71 @@ export default function AttemptDetails() {
               <tbody>
                 {events.length > 0 ? (
                   events.map((e, i) => {
-                    runningScore += e.weight;
+                    runningScore += Number(e.weight || 0);
                     const scoreColor =
                       runningScore >= 15
                         ? "var(--danger)"
                         : runningScore >= 8
                         ? "var(--warning)"
                         : "var(--success)";
-                    const detailDistance =
-                      e.details && typeof e.details.distance === "number"
-                        ? `d=${e.details.distance.toFixed(3)}`
-                        : null;
+                    const detailsSummary = formatEventDetailsSummary(e.details);
+
                     return (
                       <tr key={`${e.time}-${i}`}>
                         <th scope="row" className="mono">
                           {formatTimestamp(e.time)}
                         </th>
                         <td data-label="Event Type">
-                          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "0.5rem",
+                              flexWrap: "wrap",
+                            }}
+                          >
                             <span className={`badge ${getEventBadgeClass(e.event_type)}`}>
-                              {e.event_type.replace(/_/g, " ")}
+                              {String(e.event_type || "").replace(/_/g, " ")}
                             </span>
-                            {detailDistance && (
-                              <span className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
-                                {detailDistance}
+                            {detailsSummary && (
+                              <span
+                                className="mono"
+                                style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}
+                              >
+                                {detailsSummary}
                               </span>
                             )}
                           </div>
                         </td>
                         <td data-label="Evidence">
                           {e.evidence_url ? (
-                            <button
-                              type="button"
-                              className="btn btn--secondary btn--sm no-print"
-                              onClick={() => setSelectedEvidence(e)}
-                            >
-                              View Snapshot
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="evidence-thumb-btn no-print"
+                                onClick={() => setSelectedEvidence(e)}
+                              >
+                                <img
+                                  src={e.evidence_url}
+                                  alt=""
+                                  aria-hidden="true"
+                                  className="evidence-thumb-preview"
+                                  loading="lazy"
+                                />
+                                <span>View Snapshot</span>
+                              </button>
+                              <figure className="evidence-print-figure print-only">
+                                <img
+                                  src={e.evidence_url}
+                                  alt={`Evidence snapshot for ${e.event_type} at ${formatTimestamp(e.time)}`}
+                                  className="evidence-print-img"
+                                />
+                              </figure>
+                            </>
                           ) : (
-                            <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>—</span>
+                            <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>
+                              —
+                            </span>
                           )}
                         </td>
                         <td data-label="Weight">
@@ -336,7 +742,16 @@ export default function AttemptDetails() {
                   })
                 ) : (
                   <tr>
-                    <td colSpan={5} className="cell-empty" style={{ textAlign: "center", padding: "2.5rem", color: "var(--success)", fontWeight: 600 }}>
+                    <td
+                      colSpan={5}
+                      className="cell-empty"
+                      style={{
+                        textAlign: "center",
+                        padding: "2.5rem",
+                        color: "var(--success)",
+                        fontWeight: 600,
+                      }}
+                    >
                       Clean Session — No integrity events recorded.
                     </td>
                   </tr>
@@ -349,31 +764,75 @@ export default function AttemptDetails() {
         {/* Evidence Snapshot Lightbox */}
         <dialog
           ref={lightboxRef}
-          className="modal-dialog"
+          className="modal-dialog evidence-lightbox-dialog"
           aria-labelledby="evidence-lightbox-title"
           onClose={() => setSelectedEvidence(null)}
-          onCancel={() => setSelectedEvidence(null)}
+          onCancel={(e) => {
+            e.preventDefault();
+            setSelectedEvidence(null);
+          }}
+          onPointerDown={(e) => {
+            if (lightboxRef.current) {
+              backdropPressRef.current = isPointOutsideDialog(e, lightboxRef.current);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (
+              backdropPressRef.current &&
+              lightboxRef.current &&
+              isPointOutsideDialog(e, lightboxRef.current)
+            ) {
+              setSelectedEvidence(null);
+            }
+            backdropPressRef.current = false;
+          }}
         >
           {selectedEvidence && (
             <>
               <div className="modal-body">
-                <h2 id="evidence-lightbox-title" className="modal-title">
-                  {selectedEvidence.event_type.replace(/_/g, " ")}
-                </h2>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.75rem",
+                    flexWrap: "wrap",
+                    marginBottom: "0.375rem",
+                  }}
+                >
+                  <h1 id="evidence-lightbox-title" className="modal-title" style={{ margin: 0 }}>
+                    {String(selectedEvidence.event_type || "").replace(/_/g, " ")}
+                  </h1>
+                  <span className="badge badge--neutral mono">
+                    +{selectedEvidence.weight} pts
+                  </span>
+                </div>
                 <p className="modal-desc" style={{ marginBottom: "1rem" }}>
                   Captured at {formatTimestamp(selectedEvidence.time)}
                   {selectedEvidence.details?.distance !== undefined
-                    ? ` • distance ${Number(selectedEvidence.details.distance).toFixed(4)} (${selectedEvidence.details.band || ""})`
+                    ? ` • distance ${Number(selectedEvidence.details.distance).toFixed(4)}${
+                        selectedEvidence.details.band ? ` (${selectedEvidence.details.band})` : ""
+                      }`
+                    : ""}
+                  {selectedEvidence.details?.confidence !== undefined
+                    ? ` • confidence ${(Number(selectedEvidence.details.confidence) * 100).toFixed(1)}%`
                     : ""}
                 </p>
-                <img
-                  src={selectedEvidence.evidence_url}
-                  alt={`Evidence snapshot for ${selectedEvidence.event_type}`}
-                  style={{ width: "100%", borderRadius: "var(--radius-sm)", display: "block" }}
-                />
+                <div className="evidence-lightbox-frame">
+                  <img
+                    src={selectedEvidence.evidence_url}
+                    alt={`Evidence snapshot for ${selectedEvidence.event_type}`}
+                    className="evidence-lightbox-img"
+                  />
+                </div>
               </div>
               <div className="modal-actions">
-                <button type="button" className="btn btn--primary" onClick={() => setSelectedEvidence(null)}>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setSelectedEvidence(null)}
+                  autoFocus
+                >
                   Close
                 </button>
               </div>

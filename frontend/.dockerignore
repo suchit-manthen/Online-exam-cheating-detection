@@ -1,0 +1,19 @@
+# Git & repository metadata
+.git
+.gitignore
+
+# Dependencies & build outputs
+node_modules/
+dist/
+coverage/
+.vercel/
+
+# Secrets & environment files
+.env
+.env*
+!.env.example
+
+# Automated test suites & logs
+src/test/
+*.log
+*.zip

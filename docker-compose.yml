@@ -3,51 +3,94 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-      POSTGRES_DB: exam_proctoring
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-exam_proctoring}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./backend/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d exam_proctoring"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-exam_proctoring}"]
       interval: 5s
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        REQUIREMENTS_FILE: ${REQUIREMENTS_FILE:-requirements.txt}
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://postgres:password@db:5432/exam_proctoring
-      JWT_SECRET_KEY: change-this-in-production-to-a-long-random-secret
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-exam_proctoring}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-local-dev-jwt-secret-only}
+      JWT_ISSUER: ${JWT_ISSUER:-secureexam-api}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000}
       FLASK_DEBUG: "false"
-      SEED_DEMO_USERS: "true"
+      AUTO_INIT_SCHEMA: "true"
+      SEED_DEMO_USERS: ${SEED_DEMO_USERS:-true}
+      PROCTORING_PROFILE: ${PROCTORING_PROFILE:-balanced}
+      PHONE_CONFIDENCE: ${PHONE_CONFIDENCE:-0.45}
+      ENABLE_LIVENESS_CHECK: ${ENABLE_LIVENESS_CHECK:-true}
+      ENABLE_FACE_ANALYSIS: ${ENABLE_FACE_ANALYSIS:-true}
+      ENABLE_PHONE_DETECTION: ${ENABLE_PHONE_DETECTION:-true}
+      ENABLE_FACE_IDENTITY: ${ENABLE_FACE_IDENTITY:-true}
+      MAX_ATTEMPTS_PER_EXAM: ${MAX_ATTEMPTS_PER_EXAM:-5}
+      MIN_FRAME_COVERAGE_SECONDS_PER_FRAME: ${MIN_FRAME_COVERAGE_SECONDS_PER_FRAME:-15}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
     ports:
       - "5000:5000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   frontend:
     build:
       context: ./frontend
       args:
-        VITE_API_URL: http://localhost:5000
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:5000}
+        VITE_SHOW_DEMO_CREDENTIALS: ${VITE_SHOW_DEMO_CREDENTIALS:-false}
+        VITE_ENABLE_EDGE_VISION: ${VITE_ENABLE_EDGE_VISION:-false}
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "3000:80"
-
-  # Optional future Redis service (see improvement plan Section 5)
-  # redis:
-  #   image: redis:7-alpine
-  #   ports:
-  #     - "6379:6379"
+      - "3000:8080"
 
 volumes:
   pgdata:
+  redisdata:

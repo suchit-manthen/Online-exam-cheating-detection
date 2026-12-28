@@ -1,0 +1,32 @@
+# Git & repository metadata
+.git
+.gitignore
+
+# Secrets & local environment files
+.env
+*.env
+.env.*
+!.env.example
+
+# Virtual environments & Python caches
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Tests, linters & coverage artifacts
+tests/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local model weights & archives (downloaded lazily or mounted at runtime)
+*.pt
+*.onnx
+*.zip
+*.tar.gz
+*.log

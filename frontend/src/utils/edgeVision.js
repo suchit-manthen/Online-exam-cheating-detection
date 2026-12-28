@@ -1,22 +1,34 @@
 /**
- * Optional client-edge vision offloading powered by `@mediapipe/tasks-vision`.
+ * Optional client-edge vision offloading powered by MediaPipe Tasks Vision.
  *
  * Disabled by default so the base frontend bundle stays lightweight.
  * To enable in production:
- *   1. `cd frontend && npm install @mediapipe/tasks-vision`
- *   2. Set `VITE_ENABLE_EDGE_VISION=true` in `frontend/.env`
+ *   Set `VITE_ENABLE_EDGE_VISION=true` in `frontend/.env`
  *
- * When enabled, runs FaceLandmarker locally in WebAssembly/WebGL for instant
- * NO_FACE / MULTIPLE_FACES / head yaw / pitch down / bilateral iris gaze checks,
- * allowing Webcam.jsx to throttle authoritative server uploads to ~8s intervals.
+ * When enabled, loads `@mediapipe/tasks-vision@0.10.18` directly from its
+ * pinned browser ESM bundle and runs FaceLandmarker locally in WebAssembly/WebGL
+ * for instant NO_FACE / MULTIPLE_FACES / head yaw / pitch down / bilateral iris
+ * gaze checks, allowing Webcam.jsx to throttle authoritative server uploads.
  */
+
+export const MEDIAPIPE_VISION_VERSION = "0.10.18";
+export const MEDIAPIPE_VISION_ESM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VISION_VERSION}/vision_bundle.mjs`;
+export const MEDIAPIPE_WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VISION_VERSION}/wasm`;
+export const FACE_LANDMARKER_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 const EDGE_THRESHOLDS = {
   headYaw: 0.22,
   headPitchDownRatio: 0.67,
-  gazeLeft: 0.30,
-  gazeRight: 0.70,
+  gazeLeft: 0.3,
+  gazeRight: 0.7,
 };
+
+let lastEdgeVisionStatus = "disabled";
+
+export function getEdgeVisionStatus() {
+  return lastEdgeVisionStatus;
+}
 
 function singleEyeRatio(landmarks, outerIdx, innerIdx, irisIdx) {
   const a = landmarks[outerIdx]?.x;
@@ -39,7 +51,7 @@ export function classifyEdgeLandmarks(faceLandmarks = [], thresholds = EDGE_THRE
   }
 
   const lm = faceLandmarks[0];
-  if (!lm || lm.length <= 263) {
+  if (!lm || lm.length <= 454) {
     return { faces: 1, event: null, anomaly: false };
   }
 
@@ -80,29 +92,54 @@ export function classifyEdgeLandmarks(faceLandmarks = [], thresholds = EDGE_THRE
   return { faces: 1, event: null, anomaly: false };
 }
 
-export async function createEdgeFaceLandmarker() {
+async function initLandmarkerWithDelegate(FaceLandmarker, fileset, delegate) {
+  return FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: {
+      modelAssetPath: FACE_LANDMARKER_MODEL_URL,
+      delegate,
+    },
+    runningMode: "VIDEO",
+    numFaces: 2,
+    minFaceDetectionConfidence: 0.45,
+  });
+}
+
+export async function createEdgeFaceLandmarker({ onStatusChange } = {}) {
   if (import.meta.env.VITE_ENABLE_EDGE_VISION !== "true") {
-    return null;
+    lastEdgeVisionStatus = "disabled";
+    onStatusChange?.("disabled");
+    return { landmarker: null, status: "disabled", error: null };
   }
 
   try {
-    const pkgName = "@mediapipe/tasks-vision";
-    const vision = await import(/* @vite-ignore */ pkgName);
-    const { FilesetResolver, FaceLandmarker } = vision;
-    const fileset = await FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+    const vision = await import(/* @vite-ignore */ MEDIAPIPE_VISION_ESM_URL);
+    const { FilesetResolver, FaceLandmarker } = vision || {};
+    if (!FilesetResolver || !FaceLandmarker) {
+      throw new Error("MediaPipe tasks-vision bundle did not export FilesetResolver/FaceLandmarker.");
+    }
+
+    const fileset = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+    let landmarker = null;
+    try {
+      landmarker = await initLandmarkerWithDelegate(FaceLandmarker, fileset, "GPU");
+    } catch (gpuErr) {
+      console.warn(
+        "[EdgeVision] GPU delegate initialization failed; retrying with CPU delegate:",
+        gpuErr
+      );
+      landmarker = await initLandmarkerWithDelegate(FaceLandmarker, fileset, "CPU");
+    }
+
+    lastEdgeVisionStatus = "active";
+    onStatusChange?.("active");
+    return { landmarker, status: "active", error: null };
+  } catch (err) {
+    console.warn(
+      "[EdgeVision] MediaPipe FaceLandmarker unavailable; falling back to server-side vision:",
+      err
     );
-    return await FaceLandmarker.createFromOptions(fileset, {
-      baseOptions: {
-        modelAssetPath:
-          "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-        delegate: "GPU",
-      },
-      runningMode: "VIDEO",
-      numFaces: 2,
-      minFaceDetectionConfidence: 0.45,
-    });
-  } catch {
-    return null;
+    lastEdgeVisionStatus = "unavailable";
+    onStatusChange?.("unavailable");
+    return { landmarker: null, status: "unavailable", error: err };
   }
 }

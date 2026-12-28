@@ -6,12 +6,31 @@ Correct answers stay strictly on the backend and are never exposed to clients.
 """
 import json
 import logging
+import re
 import time
 from threading import Lock
+
+from psycopg2 import errors as pg_errors
 
 from db.connection import db_cursor
 
 logger = logging.getLogger(__name__)
+
+EXAM_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+
+class ExamAlreadyExistsError(Exception):
+    """Raised when attempting to create an exam with an ID that already exists."""
+
+
+def validate_exam_id(exam_id):
+    cleaned = str(exam_id or "").strip()
+    if not EXAM_ID_PATTERN.match(cleaned):
+        raise ValueError(
+            "exam_id must be 2-64 characters matching ^[a-z0-9][a-z0-9_-]{1,63}$"
+        )
+    return cleaned
+
 
 EXAMS = {
     "ai_exam_1": {
@@ -19,6 +38,7 @@ EXAMS = {
         "title": "AI & Computer Science Fundamentals",
         "description": "Proctored multiple-choice assessment covering machine learning, computer vision, algorithms, and systems.",
         "duration_seconds": 1800,
+        "is_active": True,
         "questions": [
             {
                 "id": 1,
@@ -140,6 +160,7 @@ def seed_default_exams():
                 """,
                 (exam["exam_id"], exam["title"], exam["description"], int(exam["duration_seconds"])),
             )
+            cur.execute("SELECT id FROM exams WHERE id = %s FOR UPDATE", (exam["exam_id"],))
             cur.execute("SELECT COUNT(*) FROM questions WHERE exam_id = %s", (exam["exam_id"],))
             if cur.fetchone()[0] == 0:
                 for q in exam["questions"]:
@@ -205,7 +226,7 @@ def _load_exam_from_db(exam_id):
             with _cache_lock:
                 _exam_cache[exam_id] = (now, exam)
             return exam
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("Exam DB lookup failed for %s (%s); using built-in fallback", exam_id, exc)
         return None
 
@@ -233,7 +254,12 @@ def list_available_exams(include_inactive=False):
                 """
             )
             rows = cur.fetchall()
-            if rows:
+            has_any_rows = bool(rows)
+            if not has_any_rows:
+                cur.execute("SELECT 1 FROM exams LIMIT 1")
+                has_any_rows = cur.fetchone() is not None
+
+            if has_any_rows:
                 items = [
                     {
                         "exam_id": r[0],
@@ -249,7 +275,7 @@ def list_available_exams(include_inactive=False):
                     with _cache_lock:
                         _catalog_cache = (now, items)
                 return items
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("Exam catalog DB query failed (%s); using built-in fallback", exc)
 
     return [
@@ -258,51 +284,88 @@ def list_available_exams(include_inactive=False):
             "title": exam["title"],
             "description": exam["description"],
             "duration_seconds": exam["duration_seconds"],
-            "is_active": True,
+            "is_active": bool(exam.get("is_active", True)),
             "question_count": len(exam["questions"]),
         }
         for exam in EXAMS.values()
+        if include_inactive or exam.get("is_active", True)
     ]
 
 
 def _resolve_exam(exam_id):
-    db_exam = _load_exam_from_db(exam_id)
+    if not isinstance(exam_id, str) or not exam_id.strip():
+        return None
+    cleaned = exam_id.strip()
+    db_exam = _load_exam_from_db(cleaned)
     if db_exam is not None:
         return db_exam
-    return EXAMS.get(exam_id, EXAMS["ai_exam_1"])
+    return EXAMS.get(cleaned)
+
+
+def exam_exists(exam_id, require_active=True):
+    exam = _resolve_exam(exam_id)
+    if exam is None:
+        return False
+    return bool(exam.get("is_active", True)) if require_active else True
 
 
 def get_exam_metadata(exam_id):
     exam = _resolve_exam(exam_id)
+    if exam is None:
+        return None
     return {
         "exam_id": exam["exam_id"],
         "title": exam["title"],
         "description": exam["description"],
         "duration_seconds": exam["duration_seconds"],
+        "is_active": bool(exam.get("is_active", True)),
         "question_count": len(exam["questions"]),
     }
 
 
 def get_exam_questions(exam_id, include_answers=False):
     exam = _resolve_exam(exam_id)
+    if exam is None:
+        return None
     questions = exam["questions"]
     if include_answers:
-        return questions
+        return [dict(q) for q in questions]
     return [
         {k: v for k, v in q.items() if k != "correct_index"}
         for q in questions
     ]
 
 
-def create_exam_with_questions(exam_id, title, description="", duration_seconds=1800, questions=None):
-    """Create or replace an exam and its question set in PostgreSQL."""
-    cleaned_id = str(exam_id or "").strip().lower().replace(" ", "_")
-    if not cleaned_id or len(cleaned_id) > 64:
-        raise ValueError("exam_id must be 1-64 characters")
+def get_exam_detail(exam_id, include_answers=True):
+    exam = _resolve_exam(exam_id)
+    if exam is None:
+        return None
+    questions = get_exam_questions(exam_id, include_answers=include_answers) or []
+    return {
+        "exam_id": exam["exam_id"],
+        "title": exam["title"],
+        "description": exam["description"],
+        "duration_seconds": exam["duration_seconds"],
+        "is_active": bool(exam.get("is_active", True)),
+        "question_count": len(questions),
+        "questions": questions,
+    }
+
+
+def _validate_exam_payload(exam_id, title, description, duration_seconds, questions):
+    cleaned_id = validate_exam_id(exam_id)
     cleaned_title = str(title or "").strip()
     if not cleaned_title:
         raise ValueError("title is required")
-    duration = int(duration_seconds)
+    if len(cleaned_title) > 200:
+        raise ValueError("title must not exceed 200 characters")
+
+    if isinstance(duration_seconds, bool) or duration_seconds is None:
+        raise ValueError("duration_seconds must be an integer between 60 and 14400")
+    try:
+        duration = int(duration_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("duration_seconds must be an integer between 60 and 14400") from exc
     if duration < 60 or duration > 14400:
         raise ValueError("duration_seconds must be between 60 and 14400")
 
@@ -310,7 +373,7 @@ def create_exam_with_questions(exam_id, title, description="", duration_seconds=
     normalized_questions = []
     for idx, q in enumerate(q_list):
         if not isinstance(q, dict):
-            raise ValueError(f"Question {idx + 1} must be an object")
+            raise ValueError(f"Question {idx + 1} must be an object")  # noqa: TRY004
         prompt = str(q.get("question") or q.get("prompt") or "").strip()
         options = q.get("options")
         correct_idx = q.get("correct_index")
@@ -318,31 +381,88 @@ def create_exam_with_questions(exam_id, title, description="", duration_seconds=
             raise ValueError(f"Question {idx + 1} prompt is required")
         if not isinstance(options, list) or len(options) < 2:
             raise ValueError(f"Question {idx + 1} must have at least 2 options")
+        cleaned_opts = [str(o).strip() for o in options]
+        if any(not opt for opt in cleaned_opts):
+            raise ValueError(f"Question {idx + 1} options must be non-empty")
         if isinstance(correct_idx, bool):
-            raise ValueError(f"Question {idx + 1} correct_index must be an integer")
+            raise ValueError(f"Question {idx + 1} correct_index must be an integer")  # noqa: TRY004
         try:
             c_idx = int(correct_idx)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Question {idx + 1} correct_index must be an integer") from exc
-        if c_idx < 0 or c_idx >= len(options):
+        if c_idx < 0 or c_idx >= len(cleaned_opts):
             raise ValueError(f"Question {idx + 1} correct_index is out of bounds")
-        normalized_questions.append((prompt, [str(o).strip() for o in options], c_idx))
+        normalized_questions.append((prompt, cleaned_opts, c_idx))
 
     if not normalized_questions:
         raise ValueError("At least one question is required")
 
+    cleaned_desc = str(description or "").strip()
+    return cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions
+
+
+def create_exam_with_questions(exam_id, title, description="", duration_seconds=1800, questions=None):
+    """Create a new exam and its question set in PostgreSQL without overwriting existing exams."""
+    cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions = _validate_exam_payload(
+        exam_id, title, description, duration_seconds, questions
+    )
+
+    try:
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO exams (id, title, description, duration_seconds, is_active)
+                VALUES (%s, %s, %s, %s, TRUE)
+                """,
+                (cleaned_id, cleaned_title, cleaned_desc, duration),
+            )
+            for prompt, opts, c_idx in normalized_questions:
+                cur.execute(
+                    """
+                    INSERT INTO questions (exam_id, prompt, options, correct_index)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (cleaned_id, prompt, json.dumps(opts), c_idx),
+                )
+    except pg_errors.UniqueViolation as exc:
+        raise ExamAlreadyExistsError(f"Exam '{cleaned_id}' already exists") from exc
+
+    invalidate_exam_cache(cleaned_id)
+    return {
+        "exam_id": cleaned_id,
+        "title": cleaned_title,
+        "description": cleaned_desc,
+        "duration_seconds": duration,
+        "is_active": True,
+        "question_count": len(normalized_questions),
+    }
+
+
+def update_exam_with_questions(
+    exam_id, title, description="", duration_seconds=1800, questions=None, is_active=None
+):
+    """Update an existing exam and replace its question set in PostgreSQL."""
+    cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions = _validate_exam_payload(
+        exam_id, title, description, duration_seconds, questions
+    )
+
     with db_cursor(commit=True) as cur:
+        cur.execute("SELECT is_active FROM exams WHERE id = %s FOR UPDATE", (cleaned_id,))
+        existing = cur.fetchone()
+        if existing is None:
+            raise LookupError(f"Exam '{cleaned_id}' not found")
+
+        active_flag = bool(existing[0]) if is_active is None else bool(is_active)
         cur.execute(
             """
-            INSERT INTO exams (id, title, description, duration_seconds, is_active)
-            VALUES (%s, %s, %s, %s, TRUE)
-            ON CONFLICT (id) DO UPDATE
-                SET title = EXCLUDED.title,
-                    description = EXCLUDED.description,
-                    duration_seconds = EXCLUDED.duration_seconds,
-                    is_active = TRUE
+            UPDATE exams
+            SET title = %s,
+                description = %s,
+                duration_seconds = %s,
+                is_active = %s
+            WHERE id = %s
             """,
-            (cleaned_id, cleaned_title, str(description or "").strip(), duration),
+            (cleaned_title, cleaned_desc, duration, active_flag, cleaned_id),
         )
         cur.execute("DELETE FROM questions WHERE exam_id = %s", (cleaned_id,))
         for prompt, opts, c_idx in normalized_questions:
@@ -358,15 +478,41 @@ def create_exam_with_questions(exam_id, title, description="", duration_seconds=
     return {
         "exam_id": cleaned_id,
         "title": cleaned_title,
-        "description": str(description or "").strip(),
+        "description": cleaned_desc,
         "duration_seconds": duration,
+        "is_active": active_flag,
         "question_count": len(normalized_questions),
     }
+
+
+def deactivate_exam(exam_id):
+    """Soft-deactivate an exam (is_active = FALSE) and invalidate caches."""
+    cleaned_id = str(exam_id or "").strip()
+    if not cleaned_id:
+        return False
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE exams
+            SET is_active = FALSE
+            WHERE id = %s
+            RETURNING id
+            """,
+            (cleaned_id,),
+        )
+        updated = cur.fetchone() is not None
+
+    if updated:
+        invalidate_exam_cache(cleaned_id)
+    return updated
 
 
 def grade_exam_answers(exam_id, answers):
     """Grade a mapping of {question_index_str: selected_option_index} server-side."""
     questions = get_exam_questions(exam_id, include_answers=True)
+    if questions is None:
+        raise LookupError(f"Exam not found: {exam_id}")
     if not isinstance(answers, dict):
         answers = {}
 

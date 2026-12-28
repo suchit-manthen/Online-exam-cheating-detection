@@ -2,8 +2,14 @@ from flask import Blueprint, jsonify, request
 
 from config import Config
 from db.attempts import get_attempt_owner, save_face_embedding
-from proctoring.face import extract_face
-from proctoring.face_auth import average_embeddings, get_face_embedding
+from proctoring.face import check_enrollment_liveness, extract_face
+from proctoring.face_auth import (
+    LITE_PRESENCE_SENTINEL,
+    average_embeddings,
+    get_face_embedding,
+    get_identity_status,
+    is_identity_model_available,
+)
 from routes import api_error
 from schemas import decode_base64_image, parse_capture_face
 from services.auth_service import require_auth, user_owns_attempt
@@ -11,6 +17,15 @@ from services.proctoring_service import cache_face_embedding
 from services.rate_limiter import rate_limit
 
 bp = Blueprint("face_auth", __name__)
+
+MAX_ENROLLMENT_FRAMES = 5
+
+
+def _persist_face_enrollment(attempt_id, embedding, liveness_verified=False):
+    try:
+        return save_face_embedding(attempt_id, embedding, liveness_verified=liveness_verified)
+    except TypeError:
+        return save_face_embedding(attempt_id, embedding)
 
 
 @bp.route("/capture-face", methods=["POST"])
@@ -27,27 +42,47 @@ def capture_face():
         return api_error(403, "FORBIDDEN", "Access denied")
     if owner["status"] != "ONGOING":
         return api_error(409, "CONFLICT", "Cannot register face for a closed exam attempt")
+    if owner["face_registered"]:
+        return api_error(
+            409,
+            "FACE_ALREADY_REGISTERED",
+            "Face identity is already registered for this attempt.",
+        )
 
-    # Support optional multi-frame centroid capture (`frames: [...]`) alongside single `frame`
+    # Support multi-frame centroid & liveness capture (`frames: [...]`) alongside single `frame`
     raw_frames = raw_body.get("frames")
     frame_inputs = []
     if isinstance(raw_frames, list) and len(raw_frames) > 0:
-        frame_inputs = [f for f in raw_frames[:3] if isinstance(f, str) and f.strip()]
+        frame_inputs = [f for f in raw_frames[:MAX_ENROLLMENT_FRAMES] if isinstance(f, str) and f.strip()]
     if not frame_inputs:
         frame_inputs = [payload.frame]
 
+    decoded_frames = []
     valid_faces = []
+    landmarks_list = []
     last_quality_hint = None
     saw_multiple = False
 
     for raw_frame in frame_inputs:
         image = decode_base64_image(raw_frame)
-        face, face_count, quality_hint = extract_face(image)
+        try:
+            extracted = extract_face(image, return_landmarks=True)
+        except TypeError:
+            extracted = extract_face(image)
+
+        if len(extracted) == 4:
+            face, face_count, quality_hint, landmarks = extracted
+        else:
+            face, face_count, quality_hint = extracted
+            landmarks = None
+
         if face_count > 1:
             saw_multiple = True
             break
         if face_count == 1 and face is not None:
+            decoded_frames.append(image)
             valid_faces.append(face)
+            landmarks_list.append(landmarks)
             if quality_hint:
                 last_quality_hint = quality_hint
 
@@ -61,8 +96,76 @@ def capture_face():
             "No face detected. Center your face in balanced lighting (if wearing glasses, tilt slightly to reduce glare) and try again.",
         )
 
+    liveness_enabled = bool(getattr(Config, "ENABLE_LIVENESS_CHECK", True))
+    if liveness_enabled:
+        liveness = check_enrollment_liveness(decoded_frames, valid_faces, landmarks_list)
+        if len(valid_faces) < 2:
+            return api_error(
+                400,
+                "LIVENESS_FAILED",
+                "Could not detect your face consistently across multiple frames for liveness verification. Keep your face centered and try again.",
+            )
+        if not liveness.get("passed"):
+            return api_error(
+                400,
+                "LIVENESS_FAILED",
+                liveness.get("reason")
+                or "Liveness verification failed. Move slightly or blink naturally during verification.",
+            )
+    else:
+        liveness = {
+            "passed": False,
+            "mode": "disabled",
+            "liveness_score": 0.0,
+            "frames_checked": len(valid_faces),
+            "mean_frame_diff": 0.0,
+            "blink_detected": False,
+            "motion_detected": False,
+            "reason": "Liveness check disabled by server configuration.",
+        }
+
+    liveness_verified = bool(liveness_enabled and liveness.get("passed"))
+
     if not Config.ENABLE_FACE_IDENTITY:
-        return jsonify({"status": "FACE_REGISTERED", "identity_tracking": "disabled"})
+        persisted = _persist_face_enrollment(
+            payload.attempt_id,
+            {"mode": "identity_disabled"},
+            liveness_verified=liveness_verified,
+        )
+        if not persisted:
+            return api_error(
+                409,
+                "FACE_ALREADY_REGISTERED",
+                "Face identity is already registered for this attempt.",
+            )
+        return jsonify({
+            "status": "FACE_REGISTERED",
+            "identity_tracking": "disabled",
+            "samples_used": len(valid_faces),
+            "quality_hint": last_quality_hint,
+            "liveness": liveness,
+        })
+
+    if not is_identity_model_available():
+        persisted = _persist_face_enrollment(
+            payload.attempt_id,
+            LITE_PRESENCE_SENTINEL,
+            liveness_verified=liveness_verified,
+        )
+        if not persisted:
+            return api_error(
+                409,
+                "FACE_ALREADY_REGISTERED",
+                "Face identity is already registered for this attempt.",
+            )
+        cache_face_embedding(payload.attempt_id, LITE_PRESENCE_SENTINEL)
+        return jsonify({
+            "status": "FACE_REGISTERED",
+            "identity_tracking": "unavailable_lite_mode",
+            "samples_used": len(valid_faces),
+            "quality_hint": last_quality_hint,
+            "liveness": liveness,
+        })
 
     embeddings = []
     for face in valid_faces:
@@ -75,11 +178,19 @@ def capture_face():
         hint = last_quality_hint or "Please adjust lighting and look directly at the camera."
         return api_error(400, "FACE_EMBEDDING_FAILED", f"Unable to extract face features. {hint}")
 
-    save_face_embedding(payload.attempt_id, embedding)
+    persisted = _persist_face_enrollment(payload.attempt_id, embedding, liveness_verified=liveness_verified)
+    if not persisted:
+        return api_error(
+            409,
+            "FACE_ALREADY_REGISTERED",
+            "Face identity is already registered for this attempt.",
+        )
     cache_face_embedding(payload.attempt_id, embedding)
     return jsonify({
         "status": "FACE_REGISTERED",
         "identity_tracking": "enabled",
+        "identity_backend": get_identity_status(),
         "samples_used": len(embeddings),
         "quality_hint": last_quality_hint,
+        "liveness": liveness,
     })

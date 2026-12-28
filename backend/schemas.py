@@ -107,8 +107,8 @@ def parse_register(data):
     if "@" not in email or "." not in email.split("@")[-1]:
         raise ValidationError("email must be a valid email address")
     password = _parse_non_empty_str(payload.get("password"), "password", max_length=128)
-    if len(password) < 6:
-        raise ValidationError("password must be at least 6 characters long")
+    if len(password) < 8:
+        raise ValidationError("password must be at least 8 characters long")
     return RegisterRequest(email=email, password=password)
 
 
@@ -140,6 +140,10 @@ def parse_log_event(data):
 def parse_capture_face(data):
     payload = _require_dict(data)
     frame = payload.get("frame") or payload.get("image")
+    if (not isinstance(frame, str) or not frame.strip()) and isinstance(payload.get("frames"), list):
+        valid_frames = [f for f in payload["frames"] if isinstance(f, str) and f.strip()]
+        if valid_frames:
+            frame = valid_frames[0]
     if not isinstance(frame, str) or not frame.strip():
         raise ValidationError("frame is required and must be a base64 string")
     return CaptureFaceRequest(

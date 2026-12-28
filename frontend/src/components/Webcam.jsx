@@ -1,12 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import WebcamLib from "react-webcam";
 import { classifyEdgeLandmarks, createEdgeFaceLandmarker } from "../utils/edgeVision";
-import { AlertTriangleIcon } from "./Icons";
+import { AlertTriangleIcon, RefreshIcon } from "./Icons";
+
+const CAMERA_DENIED_MESSAGE =
+  "Camera access was denied or disconnected. Enable webcam permissions to continue.";
+const CAMERA_DISCONNECTED_MESSAGE =
+  "Camera stream was disconnected or revoked mid-exam. Reconnect your webcam immediately to continue.";
 
 export default function Webcam({
   onCapture,
   onEdgeSignal,
+  onCameraError,
   warningLevel,
+  identityTracking,
   intervalMs = 1500,
   serverIntervalMs = 8000,
   active = true,
@@ -14,10 +21,13 @@ export default function Webcam({
   const webcamRef = useRef(null);
   const onCaptureRef = useRef(onCapture);
   const onEdgeSignalRef = useRef(onEdgeSignal);
+  const onCameraErrorRef = useRef(onCameraError);
+  const attachedTracksRef = useRef({ tracks: [], handler: null });
   const inFlightRef = useRef(false);
   const lastServerSendRef = useRef(0);
   const [cameraError, setCameraError] = useState("");
-  const [edgeActive, setEdgeActive] = useState(false);
+  const [cameraAttemptKey, setCameraAttemptKey] = useState(0);
+  const [edgeStatus, setEdgeStatus] = useState("disabled");
 
   useEffect(() => {
     onCaptureRef.current = onCapture;
@@ -27,27 +37,104 @@ export default function Webcam({
     onEdgeSignalRef.current = onEdgeSignal;
   }, [onEdgeSignal]);
 
+  useEffect(() => {
+    onCameraErrorRef.current = onCameraError;
+  }, [onCameraError]);
+
+  const detachTrackListeners = useCallback(() => {
+    const { tracks, handler } = attachedTracksRef.current;
+    if (handler && Array.isArray(tracks)) {
+      tracks.forEach((track) => {
+        track.removeEventListener?.("ended", handler);
+      });
+    }
+    attachedTracksRef.current = { tracks: [], handler: null };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      detachTrackListeners();
+    };
+  }, [detachTrackListeners]);
+
+  const handleUserMedia = useCallback(
+    (stream) => {
+      detachTrackListeners();
+      setCameraError("");
+      onCameraErrorRef.current?.(null);
+
+      const tracks = stream?.getVideoTracks?.() || [];
+      const handleTrackEnded = () => {
+        setEdgeStatus("disabled");
+        setCameraError(CAMERA_DISCONNECTED_MESSAGE);
+        onCameraErrorRef.current?.(CAMERA_DISCONNECTED_MESSAGE);
+      };
+
+      tracks.forEach((track) => {
+        track.addEventListener?.("ended", handleTrackEnded);
+        if (track.readyState === "ended") {
+          handleTrackEnded();
+        }
+      });
+
+      attachedTracksRef.current = { tracks, handler: handleTrackEnded };
+    },
+    [detachTrackListeners]
+  );
+
+  const handleUserMediaError = useCallback(() => {
+    detachTrackListeners();
+    setEdgeStatus("disabled");
+    setCameraError(CAMERA_DENIED_MESSAGE);
+    onCameraErrorRef.current?.(CAMERA_DENIED_MESSAGE);
+  }, [detachTrackListeners]);
+
+  const handleReconnectCamera = () => {
+    detachTrackListeners();
+    setEdgeStatus("disabled");
+    setCameraError("");
+    onCameraErrorRef.current?.(null);
+    setCameraAttemptKey((prev) => prev + 1);
+  };
+
   // Progressive enhancement: load local FaceLandmarker only when VITE_ENABLE_EDGE_VISION=true
   useEffect(() => {
     if (!active || cameraError) return undefined;
     let cancelled = false;
     let landmarker = null;
     let edgeTimer = null;
+    let lastTimestampMs = 0;
 
-    createEdgeFaceLandmarker().then((instance) => {
-      if (cancelled || !instance) {
+    createEdgeFaceLandmarker().then(({ landmarker: instance, status }) => {
+      if (cancelled) {
         instance?.close?.();
         return;
       }
-      landmarker = instance;
-      setEdgeActive(true);
 
+      setEdgeStatus(status || "disabled");
+      if (status !== "active" || !instance) {
+        instance?.close?.();
+        return;
+      }
+
+      landmarker = instance;
       edgeTimer = setInterval(async () => {
         const video = webcamRef.current?.video;
-        if (!video || video.readyState < 2 || !landmarker) return;
+        if (
+          !video ||
+          video.readyState < 2 ||
+          video.videoWidth === 0 ||
+          video.videoHeight === 0 ||
+          !landmarker
+        ) {
+          return;
+        }
 
         try {
-          const result = landmarker.detectForVideo(video, performance.now());
+          const nowPerf = performance.now();
+          const ts = nowPerf > lastTimestampMs ? nowPerf : lastTimestampMs + 1;
+          lastTimestampMs = ts;
+          const result = landmarker.detectForVideo(video, ts);
           const signal = classifyEdgeLandmarks(result?.faceLandmarks || []);
           onEdgeSignalRef.current?.(signal);
 
@@ -72,11 +159,13 @@ export default function Webcam({
 
     return () => {
       cancelled = true;
-      setEdgeActive(false);
       if (edgeTimer) clearInterval(edgeTimer);
       landmarker?.close?.();
+      setEdgeStatus("disabled");
     };
   }, [active, cameraError, serverIntervalMs]);
+
+  const edgeActive = edgeStatus === "active" && active && !cameraError;
 
   // Default server-driven frame upload loop when edge vision is disabled/unavailable
   useEffect(() => {
@@ -114,6 +203,14 @@ export default function Webcam({
 
   const dotClass = cameraError || isCritical ? "live-dot live-dot--danger" : "live-dot";
   const effectiveCadence = edgeActive ? serverIntervalMs : intervalMs;
+  const visionFooterLabel =
+    edgeStatus === "active"
+      ? "Edge + AI Vision Active"
+      : edgeStatus === "unavailable"
+      ? "AI Vision Active (Edge Unavailable)"
+      : identityTracking === "unavailable_lite_mode"
+      ? "Presence Proctoring (Lite Mode)"
+      : "AI Vision Active";
 
   return (
     <section className="card proctor-cam-card" aria-label="Live proctoring camera">
@@ -129,28 +226,35 @@ export default function Webcam({
 
       <div className="proctor-cam-viewport">
         {cameraError ? (
-          <div style={{ padding: "1rem", textAlign: "center", color: "#f8fafc", fontSize: "0.8125rem" }}>
+          <div style={{ padding: "1rem", textAlign: "center", color: "#f8fafc", fontSize: "0.8125rem" }} role="alert">
             <AlertTriangleIcon size={22} />
-            <p style={{ margin: "0.5rem 0 0", color: "#cbd5e1" }}>{cameraError}</p>
+            <p style={{ margin: "0.5rem 0 0.75rem", color: "#cbd5e1" }}>{cameraError}</p>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={handleReconnectCamera}
+            >
+              <RefreshIcon size={14} />
+              <span>Reconnect Camera</span>
+            </button>
           </div>
         ) : (
           <WebcamLib
+            key={cameraAttemptKey}
             ref={webcamRef}
             audio={false}
             screenshotFormat="image/jpeg"
             screenshotQuality={0.7}
             videoConstraints={{ facingMode: "user", width: 480, height: 360 }}
-            onUserMedia={() => setCameraError("")}
-            onUserMediaError={() =>
-              setCameraError("Camera access was denied or disconnected. Enable webcam permissions to continue.")
-            }
+            onUserMedia={handleUserMedia}
+            onUserMediaError={handleUserMediaError}
             className="camera-video"
           />
         )}
       </div>
 
       <div className="proctor-cam-footer">
-        <span>{edgeActive ? "Edge + AI Vision Active" : "AI Vision Active"}</span>
+        <span>{visionFooterLabel}</span>
         <span className="mono">{Math.round((effectiveCadence / 1000) * 10) / 10}s cadence</span>
       </div>
     </section>

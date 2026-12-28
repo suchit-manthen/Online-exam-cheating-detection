@@ -1,11 +1,13 @@
 # Render Blueprint for SecureExam Proctoring API + Managed PostgreSQL
 # Docs: https://render.com/docs/blueprint-spec
 #
-# Memory note:
+# Memory & Scaling Notes:
 # - Full AI stack (requirements.txt: MediaPipe + YOLOv11 + DeepFace/TensorFlow)
 #   requires at least Render Standard (2 GB RAM).
 # - For Free / Starter (512 MB RAM), switch buildCommand to requirements-lite.txt
-#   and set ENABLE_PHONE_DETECTION=false (OpenCV Haar face detection + fallback identity).
+#   and set ENABLE_PHONE_DETECTION=false (uses OpenCV Haar face presence detection in lite mode).
+# - When REDIS_URL is configured (Render Key Value / Upstash Redis), you can safely scale
+#   GUNICORN_WORKERS=2+ across multiple workers/replicas.
 
 databases:
   - name: secureexam-db
@@ -19,8 +21,8 @@ services:
     runtime: python
     rootDir: backend
     plan: standard
-    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    buildCommand: pip install --upgrade pip && pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision && pip install -r requirements.txt && (pip uninstall -y opencv-python opencv-contrib-python || true) && pip install --no-deps --force-reinstall "opencv-contrib-python-headless>=4.10,<4.12"
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers ${GUNICORN_WORKERS:-1} --threads ${GUNICORN_THREADS:-4} --timeout 120
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -35,8 +37,16 @@ services:
         fromDatabase:
           name: secureexam-db
           property: connectionString
+      - key: REDIS_URL
+        sync: false # Optional: connect Render Key Value or Upstash Redis URL for distributed state & multi-worker scaling
+      - key: GUNICORN_WORKERS
+        value: "1" # Increase to "2" when REDIS_URL is set on 2 GB+ plans
+      - key: GUNICORN_THREADS
+        value: "4"
       - key: JWT_SECRET_KEY
         generateValue: true
+      - key: JWT_ISSUER
+        value: secureexam-api
       - key: JWT_EXPIRY_MINUTES
         value: "120"
       - key: CORS_ORIGINS
@@ -53,13 +63,41 @@ services:
         value: "1"
       - key: DB_POOL_MAX
         value: "10"
-      - key: TERMINATION_SCORE_THRESHOLD
-        value: "15"
-      - key: ABANDONED_TIMEOUT_MINUTES
-        value: "5"
+      - key: PROCTORING_PROFILE
+        value: balanced
+      - key: PHONE_CONFIDENCE
+        value: "0.45"
+      - key: ENABLE_LIVENESS_CHECK
+        value: "true"
       - key: ENABLE_FACE_ANALYSIS
         value: "true"
       - key: ENABLE_PHONE_DETECTION
         value: "true"
       - key: ENABLE_FACE_IDENTITY
         value: "true"
+      - key: TERMINATION_SCORE_THRESHOLD
+        value: "15"
+      - key: ABANDONED_TIMEOUT_MINUTES
+        value: "5"
+      - key: EXAM_DEADLINE_GRACE_SECONDS
+        value: "60"
+      - key: MAX_ATTEMPTS_PER_EXAM
+        value: "5"
+      - key: MIN_FRAME_COVERAGE_SECONDS_PER_FRAME
+        value: "15"
+      - key: MAX_EVIDENCE_SNAPSHOTS
+        value: "5"
+      - key: TF_ENABLE_ONEDNN_OPTS
+        value: "0"
+      - key: S3_BUCKET
+        sync: false # Optional: S3 / Cloudflare R2 bucket for violation evidence snapshots
+      - key: S3_REGION
+        value: auto
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_PUBLIC_BASE_URL
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import logging
 import os
 
@@ -61,6 +62,43 @@ def get_user_by_id(user_id):
         if not row:
             return None
         return {"id": row[0], "email": row[1], "role": row[2]}
+
+
+def revoke_token_db(jti, expires_at_ts):
+    """Persist a revoked JWT jti until its natural expiry and prune already-expired rows."""
+    expires_at = datetime.fromtimestamp(float(expires_at_ts), tz=timezone.utc)
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO revoked_tokens (jti, expires_at)
+            VALUES (%s, %s)
+            ON CONFLICT (jti) DO UPDATE
+                SET expires_at = GREATEST(revoked_tokens.expires_at, EXCLUDED.expires_at)
+            """,
+            (jti, expires_at),
+        )
+        cur.execute("DELETE FROM revoked_tokens WHERE expires_at <= NOW()")
+
+
+def is_token_revoked_db(jti):
+    """Return True if jti is present in revoked_tokens and has not yet expired."""
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1
+            FROM revoked_tokens
+            WHERE jti = %s AND expires_at > NOW()
+            """,
+            (jti,),
+        )
+        return cur.fetchone() is not None
+
+
+def prune_expired_revoked_tokens():
+    """Delete expired revoked token rows and return the number removed."""
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM revoked_tokens WHERE expires_at <= NOW()")
+        return cur.rowcount
 
 
 def ensure_demo_users():

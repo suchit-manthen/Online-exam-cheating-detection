@@ -21,7 +21,10 @@ export function extractErrorMessage(data, fallback = "Something went wrong. Plea
   return fallback;
 }
 
-export async function apiRequest(path, { method = "GET", body, auth = true, headers = {}, signal, onUnauthorized } = {}) {
+export async function apiRequest(
+  path,
+  { method = "GET", body, auth = true, headers = {}, signal, keepalive = false, onUnauthorized } = {}
+) {
   const reqHeaders = {
     ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     ...(auth ? authHeaders(headers) : headers),
@@ -34,6 +37,7 @@ export async function apiRequest(path, { method = "GET", body, auth = true, head
       headers: reqHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
+      ...(keepalive ? { keepalive: true } : {}),
     });
   } catch (err) {
     if (err.name === "AbortError") {
