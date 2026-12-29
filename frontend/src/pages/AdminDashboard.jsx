@@ -4,6 +4,7 @@ import AppHeader from "../components/AppHeader";
 import ConfirmDialog from "../components/ConfirmDialog";
 import ExamImportModal from "../components/ExamImportModal";
 import LtiPlatformsModal from "../components/LtiPlatformsModal";
+import OrgGovernanceModal from "../components/OrgGovernanceModal";
 import PartnerIntegrationsModal from "../components/PartnerIntegrationsModal";
 import {
   AlertTriangleIcon,
@@ -128,6 +129,7 @@ export default function AdminDashboard() {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [partnerModalOpen, setPartnerModalOpen] = useState(false);
   const [ltiModalOpen, setLtiModalOpen] = useState(false);
+  const [orgModalOpen, setOrgModalOpen] = useState(false);
 
   // Server-paginated attempts & global KPI state
   const [attempts, setAttempts] = useState([]);
@@ -1001,6 +1003,13 @@ export default function AdminDashboard() {
               onClick={() => setLtiModalOpen(true)}
             >
               LMS / LTI 1.3
+            </button>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => setOrgModalOpen(true)}
+            >
+              Organizations &amp; Privacy
             </button>
             <button
               type="button"
@@ -2225,6 +2234,14 @@ export default function AdminDashboard() {
           open={ltiModalOpen}
           exams={exams}
           onClose={() => setLtiModalOpen(false)}
+          onUnauthorized={() => navigate("/", { replace: true })}
+        />
+      )}
+      {/* ORGANIZATIONS & PRIVACY GOVERNANCE MODAL */}
+      {orgModalOpen && (
+        <OrgGovernanceModal
+          open={orgModalOpen}
+          onClose={() => setOrgModalOpen(false)}
           onUnauthorized={() => navigate("/", { replace: true })}
         />
       )}

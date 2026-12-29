@@ -49,6 +49,7 @@ export default function FaceVerify() {
   const [captureStatus, setCaptureStatus] = useState("");
   const [captureStep, setCaptureStep] = useState(0);
   const [initializing, setInitializing] = useState(true);
+  const [biometricConsentAccepted, setBiometricConsentAccepted] = useState(true);
 
   useEffect(() => {
     document.title = "Identity Verification | SecureExam";
@@ -260,6 +261,21 @@ export default function FaceVerify() {
         setAttemptId(activeAttemptId);
         setExamMeta(activeExamMeta);
         setExpiresAt(activeExpiresAt);
+      }
+
+      // Best-effort biometric consent audit record (never blocks verification flow)
+      if (activeAttemptId) {
+        try {
+          await apiRequest(`/attempts/${encodeURIComponent(activeAttemptId)}/consent`, {
+            method: "POST",
+            body: {
+              consent_version: "v1.0",
+              accepted: Boolean(biometricConsentAccepted),
+            },
+          });
+        } catch {
+          // Non-blocking consent audit recording
+        }
       }
 
       // Capture 4 spaced frames (~300ms apart) so backend anti-spoofing sees natural motion
@@ -605,7 +621,8 @@ export default function FaceVerify() {
                     !cameraReady ||
                     Boolean(cameraError) ||
                     (!attemptId && !selectedExamId) ||
-                    Boolean(selectedExamBlockedReason)
+                    Boolean(selectedExamBlockedReason) ||
+                    !biometricConsentAccepted
                   }
                 >
                   {verifying ? (
@@ -672,9 +689,38 @@ export default function FaceVerify() {
                 </li>
               </ul>
 
-              <p style={{ fontSize: "0.75rem", color: "var(--text-muted)", margin: "1rem 0 0", borderTop: "1px solid var(--border)", paddingTop: "0.75rem" }}>
-                By starting this exam, you consent to automated AI proctoring, liveness checks, and event logging for academic integrity review.
-              </p>
+              <div
+                style={{
+                  marginTop: "1rem",
+                  borderTop: "1px solid var(--border)",
+                  paddingTop: "0.75rem",
+                  fontSize: "0.78rem",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <label
+                  htmlFor="biometric-consent-checkbox"
+                  style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", cursor: "pointer" }}
+                >
+                  <input
+                    id="biometric-consent-checkbox"
+                    type="checkbox"
+                    checked={biometricConsentAccepted}
+                    onChange={(e) => setBiometricConsentAccepted(e.target.checked)}
+                    style={{ marginTop: 2, flexShrink: 0 }}
+                  />
+                  <span>
+                    I consent to temporary biometric identity verification, automated AI proctoring,
+                    and integrity event logging under the organization&apos;s data retention policy.
+                  </span>
+                </label>
+                {!biometricConsentAccepted && (
+                  <p style={{ margin: "0.4rem 0 0", color: "var(--warning)", fontSize: "0.75rem" }}>
+                    Biometric consent is required to start online proctoring. Uncheck to opt out and
+                    contact your exam administrator for an alternative in-person proctoring arrangement.
+                  </p>
+                )}
+              </div>
             </section>
           </aside>
         </div>

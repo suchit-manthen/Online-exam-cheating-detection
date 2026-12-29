@@ -19,6 +19,7 @@ from routes.frontend_events import frontend_bp
 from routes.lti import lti_bp
 from routes.partner import partner_bp
 from routes.proctoring import proctoring_bp
+from routes.tenant import tenant_bp
 from schemas import ValidationError
 from services.proctoring_service import get_ml_capabilities, get_store_stats
 
@@ -177,6 +178,7 @@ def create_app(config_class=Config):
     app.register_blueprint(face_auth_bp)
     app.register_blueprint(partner_bp)
     app.register_blueprint(lti_bp)
+    app.register_blueprint(tenant_bp)
 
     return app
 

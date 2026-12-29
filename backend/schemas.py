@@ -89,8 +89,10 @@ class CaptureFaceRequest:
 @dataclass(frozen=True)
 class AnalyzeFrameRequest:
     attempt_id: int
-    image: str
+    image: str | None = None
     ui_active: bool = False
+    mode: str = "full"
+    edge_hint: dict | None = None
 
 
 def parse_login(data):
@@ -155,11 +157,33 @@ def parse_capture_face(data):
 
 def parse_analyze_frame(data):
     payload = _require_dict(data)
+    raw_mode = payload.get("mode", "full")
+    if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("full", "edge_heartbeat"):
+        raise ValidationError("mode must be 'full' or 'edge_heartbeat'")
+    mode = raw_mode.strip().lower()
+
+    raw_hint = payload.get("edge_hint")
+    edge_hint = None
+    if raw_hint is not None:
+        if not isinstance(raw_hint, dict):
+            raise ValidationError("edge_hint must be an object")
+        edge_hint = {}
+        if "faces" in raw_hint and raw_hint["faces"] is not None:
+            edge_hint["faces"] = _parse_int(raw_hint["faces"], "edge_hint.faces")
+        if "suspicious" in raw_hint and raw_hint["suspicious"] is not None:
+            edge_hint["suspicious"] = bool(raw_hint["suspicious"])
+
     image = payload.get("image")
-    if not isinstance(image, str) or not image.strip():
-        raise ValidationError("image is required and must be a base64 string")
+    if mode == "full":
+        if not isinstance(image, str) or not image.strip():
+            raise ValidationError("image is required and must be a base64 string")
+    elif image is not None and not isinstance(image, str):
+        raise ValidationError("image must be a base64 string")
+
     return AnalyzeFrameRequest(
         attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
         image=image,
         ui_active=bool(payload.get("ui_active", False)),
+        mode=mode,
+        edge_hint=edge_hint,
     )

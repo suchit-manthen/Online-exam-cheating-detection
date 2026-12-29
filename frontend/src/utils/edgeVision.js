@@ -92,6 +92,25 @@ export function classifyEdgeLandmarks(faceLandmarks = [], thresholds = EDGE_THRE
   return { faces: 1, event: null, anomaly: false };
 }
 
+/**
+ * Decide whether the next edge cycle should send a lightweight `edge_heartbeat`
+ * or a full JPEG frame to `/analyze-frame`.
+ *
+ * - Any edge anomaly triggers an immediate `full` server check and resets the counter.
+ * - Clean frames send `edge_heartbeat` for intermediate cycles and `full` every
+ *   `fullEveryNCycles` (default 4) for authoritative server-side YOLO phone & DeepFace checks.
+ */
+export function decideEdgeUploadMode(signal, cleanCycleCount = 0, fullEveryNCycles = 4) {
+  if (signal?.anomaly) {
+    return { mode: "full", nextCleanCycleCount: 0 };
+  }
+  const nextCount = Number(cleanCycleCount || 0) + 1;
+  if (nextCount >= fullEveryNCycles) {
+    return { mode: "full", nextCleanCycleCount: 0 };
+  }
+  return { mode: "edge_heartbeat", nextCleanCycleCount: nextCount };
+}
+
 async function initLandmarkerWithDelegate(FaceLandmarker, fileset, delegate) {
   return FaceLandmarker.createFromOptions(fileset, {
     baseOptions: {

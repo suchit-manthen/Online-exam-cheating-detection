@@ -439,6 +439,39 @@ def _resolve_eval(attempt_id, logged_eval):
     return evaluated
 
 
+def process_edge_heartbeat(attempt_id, edge_hint=None, ui_active=False):
+    """Record telemetry for a clean client-edge cycle without invoking heavy server CV models."""
+    now = time.time()
+    _record_and_maybe_flush_telemetry(attempt_id, now)
+
+    faces = 1
+    if isinstance(edge_hint, dict):
+        raw_faces = edge_hint.get("faces")
+        if isinstance(raw_faces, int) and not isinstance(raw_faces, bool):
+            faces = max(0, raw_faces)
+
+    response = {
+        "faces_detected": faces,
+        "direction": "CENTER",
+        "pitch": "CENTER",
+        "gaze": "CENTER",
+        "phone_detected": False,
+        "active_event": None,
+        "confirmed_event": None,
+        "cheating_score": None,
+        "status": None,
+        "warning": None,
+        "termination_reason": None,
+        "ui_active": bool(ui_active),
+        "soft_window_count": _get_soft_window_count(attempt_id, now),
+        "inference_mode": "edge_heartbeat",
+    }
+    _merge_eval(response, _resolve_eval(attempt_id, None))
+    if response["status"] == "TERMINATED":
+        clear_attempt_state(attempt_id)
+    return response
+
+
 def process_frame(attempt_id, frame, ui_active=False):
     """Run AI checks with dwell filtering, baseline EMA, anti-swap rechecks, and evidence capture."""
     now = time.time()
@@ -480,6 +513,7 @@ def process_frame(attempt_id, frame, ui_active=False):
         "termination_reason": None,
         "ui_active": bool(ui_active),
         "soft_window_count": _get_soft_window_count(attempt_id, now),
+        "inference_mode": "full",
     }
 
     last_eval = None

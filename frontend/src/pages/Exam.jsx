@@ -608,16 +608,28 @@ export default function Exam() {
     [logEvent]
   );
 
-  // Webcam frame analysis
+  // Webcam frame analysis (supports lightweight edge_heartbeat when VITE_ENABLE_EDGE_VISION=true)
   const sendFrameToBackend = useCallback(
-    async (image) => {
+    async (image, options = {}) => {
       if (!attemptId || closedRef.current) return;
 
       try {
         const uiActive = Date.now() - lastUiActivityRef.current < 2500;
+        const isEdgeHeartbeat =
+          import.meta.env.VITE_ENABLE_EDGE_VISION === "true" &&
+          options?.mode === "edge_heartbeat";
+        const body = isEdgeHeartbeat
+          ? {
+              attempt_id: attemptId,
+              mode: "edge_heartbeat",
+              edge_hint: options.edgeHint || { faces: 1, suspicious: false },
+              ui_active: uiActive,
+            }
+          : { image, attempt_id: attemptId, ui_active: uiActive };
+
         const data = await apiRequest("/analyze-frame", {
           method: "POST",
-          body: { image, attempt_id: attemptId, ui_active: uiActive },
+          body,
           onUnauthorized: () => navigate("/", { replace: true }),
         });
 

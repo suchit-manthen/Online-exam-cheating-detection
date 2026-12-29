@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import WebcamLib from "react-webcam";
-import { classifyEdgeLandmarks, createEdgeFaceLandmarker } from "../utils/edgeVision";
+import {
+  classifyEdgeLandmarks,
+  createEdgeFaceLandmarker,
+  decideEdgeUploadMode,
+} from "../utils/edgeVision";
 import { AlertTriangleIcon, RefreshIcon } from "./Icons";
 
 const CAMERA_DENIED_MESSAGE =
@@ -25,6 +29,7 @@ export default function Webcam({
   const attachedTracksRef = useRef({ tracks: [], handler: null });
   const inFlightRef = useRef(false);
   const lastServerSendRef = useRef(0);
+  const cleanEdgeCyclesRef = useRef(0);
   const [cameraError, setCameraError] = useState("");
   const [cameraAttemptKey, setCameraAttemptKey] = useState(0);
   const [edgeStatus, setEdgeStatus] = useState("disabled");
@@ -139,15 +144,30 @@ export default function Webcam({
           onEdgeSignalRef.current?.(signal);
 
           const now = Date.now();
-          const shouldUpload = signal.anomaly || now - lastServerSendRef.current >= serverIntervalMs;
-          if (!shouldUpload || inFlightRef.current) return;
+          const cadenceDue = now - lastServerSendRef.current >= intervalMs;
+          if ((!signal.anomaly && !cadenceDue) || inFlightRef.current) return;
 
-          const imageSrc = webcamRef.current?.getScreenshot?.();
-          if (!imageSrc) return;
+          const { mode, nextCleanCycleCount } = decideEdgeUploadMode(
+            signal,
+            cleanEdgeCyclesRef.current,
+            4
+          );
+          const edgeHint = {
+            faces: typeof signal.faces === "number" ? signal.faces : 1,
+            suspicious: Boolean(signal.anomaly),
+          };
+
+          let imageSrc = null;
+          if (mode === "full") {
+            imageSrc = webcamRef.current?.getScreenshot?.();
+            if (!imageSrc) return;
+          }
+
+          cleanEdgeCyclesRef.current = nextCleanCycleCount;
           lastServerSendRef.current = now;
           inFlightRef.current = true;
           try {
-            await onCaptureRef.current(imageSrc);
+            await onCaptureRef.current(imageSrc, { mode, edgeHint });
           } finally {
             inFlightRef.current = false;
           }
@@ -161,9 +181,10 @@ export default function Webcam({
       cancelled = true;
       if (edgeTimer) clearInterval(edgeTimer);
       landmarker?.close?.();
+      cleanEdgeCyclesRef.current = 0;
       setEdgeStatus("disabled");
     };
-  }, [active, cameraError, serverIntervalMs]);
+  }, [active, cameraError, intervalMs, serverIntervalMs]);
 
   const edgeActive = edgeStatus === "active" && active && !cameraError;
 

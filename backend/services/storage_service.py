@@ -58,6 +58,9 @@ class StorageService:
     def resolve_evidence_url(self, stored_url: str | None, expires_in: int = 900) -> str | None:
         return stored_url
 
+    def delete_snapshot(self, stored_url: str | None) -> bool:
+        return False
+
 
 class DataUriThumbnailStorage(StorageService):
     """Zero-infra fallback storing compact WebP thumbnails inline (~8-12 KB each)."""
@@ -71,6 +74,9 @@ class DataUriThumbnailStorage(StorageService):
 
     def resolve_evidence_url(self, stored_url: str | None, expires_in: int = 900) -> str | None:
         return stored_url
+
+    def delete_snapshot(self, stored_url: str | None) -> bool:
+        return False
 
 
 class S3CompatibleStorage(StorageService):
@@ -139,6 +145,22 @@ class S3CompatibleStorage(StorageService):
         except Exception as exc:
             logger.warning("S3 evidence presign failed for key %r (%s)", key, exc)
             return None
+
+    def delete_snapshot(self, stored_url: str | None) -> bool:
+        if not stored_url or not isinstance(stored_url, str):
+            return False
+        if not stored_url.startswith(self.S3_KEY_PREFIX):
+            return False
+        key = stored_url[len(self.S3_KEY_PREFIX):].lstrip("/")
+        if not key:
+            return False
+        try:
+            client = self._get_client()
+            client.delete_object(Bucket=self.bucket, Key=key)
+            return True
+        except Exception as exc:
+            logger.warning("S3 evidence delete failed for key %r (%s)", key, exc)
+            return False
 
 
 _storage_lock = Lock()

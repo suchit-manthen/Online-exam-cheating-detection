@@ -363,3 +363,61 @@ CREATE INDEX IF NOT EXISTS idx_lti_launches_attempt_id
 
 CREATE INDEX IF NOT EXISTS idx_lti_launches_created_at
     ON lti_launches (created_at DESC, id DESC);
+
+-- =============================================================================
+-- Phase 6: Multi-Tenancy, Biometric Privacy Consent & Retention Governance
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS organizations (
+    id                        SERIAL PRIMARY KEY,
+    slug                      TEXT UNIQUE NOT NULL,
+    name                      TEXT NOT NULL,
+    brand_color               TEXT NOT NULL DEFAULT '#2563eb',
+    logo_url                  TEXT,
+    proctoring_profile        TEXT NOT NULL DEFAULT 'balanced',
+    retention_days            INTEGER NOT NULL DEFAULT 30 CHECK (retention_days >= 1),
+    require_biometric_consent BOOLEAN NOT NULL DEFAULT TRUE,
+    is_active                 BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO organizations (slug, name)
+VALUES ('default', 'Default Organization')
+ON CONFLICT (slug) DO NOTHING;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL;
+
+ALTER TABLE exams
+    ADD COLUMN IF NOT EXISTS org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL;
+
+ALTER TABLE partner_integrations
+    ADD COLUMN IF NOT EXISTS org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL;
+
+ALTER TABLE lti_platforms
+    ADD COLUMN IF NOT EXISTS org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_exams_org_id
+    ON exams (org_id)
+    WHERE org_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_org_id
+    ON exam_attempts (org_id)
+    WHERE org_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS biometric_consents (
+    id              SERIAL PRIMARY KEY,
+    attempt_id      INTEGER UNIQUE NOT NULL REFERENCES exam_attempts(id) ON DELETE CASCADE,
+    user_id         TEXT NOT NULL,
+    consent_version TEXT NOT NULL DEFAULT 'v1.0',
+    accepted        BOOLEAN NOT NULL DEFAULT TRUE,
+    ip_address      TEXT,
+    user_agent      TEXT,
+    consented_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_biometric_consents_user_id
+    ON biometric_consents (user_id);

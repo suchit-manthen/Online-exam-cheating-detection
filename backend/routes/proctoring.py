@@ -4,7 +4,7 @@ from db.attempts import get_attempt_owner
 from routes import api_error
 from schemas import decode_base64_image, parse_analyze_frame
 from services.auth_service import require_auth, user_owns_attempt
-from services.proctoring_service import process_frame
+from services.proctoring_service import process_edge_heartbeat, process_frame
 from services.rate_limiter import rate_limit
 
 proctoring_bp = Blueprint("proctoring", __name__)
@@ -41,6 +41,14 @@ def analyze_frame():
                 else None
             ),
         })
+
+    if payload.mode == "edge_heartbeat":
+        response = process_edge_heartbeat(
+            payload.attempt_id,
+            edge_hint=payload.edge_hint,
+            ui_active=payload.ui_active,
+        )
+        return jsonify(response)
 
     frame = decode_base64_image(payload.image)
     try:

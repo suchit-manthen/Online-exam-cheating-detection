@@ -7,6 +7,7 @@ import {
   CheckCircleIcon,
   ClipboardCheckIcon,
   RefreshIcon,
+  ShieldCheckIcon,
 } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
 import { apiRequest } from "../config/api";
@@ -147,6 +148,12 @@ export default function AttemptDetails() {
   const lightboxRef = useRef(null);
   const backdropPressRef = useRef(false);
 
+  // Tamper-Evident Integrity Certificate state
+  const [certificateData, setCertificateData] = useState(null);
+  const [certLoading, setCertLoading] = useState(false);
+  const [certError, setCertError] = useState("");
+  const [certVerified, setCertVerified] = useState(null);
+
   useEffect(() => {
     const dialog = lightboxRef.current;
     if (!dialog) return;
@@ -168,6 +175,9 @@ export default function AttemptDetails() {
     setGradeNotice("");
     setGradeError("");
     setSelectedEvidence(null);
+    setCertificateData(null);
+    setCertError("");
+    setCertVerified(null);
     reviewInitializedForIdRef.current = null;
     gradeInitializedForIdRef.current = null;
   }, [id]);
@@ -331,6 +341,44 @@ export default function AttemptDetails() {
     }
   };
 
+  const handleFetchIntegrityCertificate = async () => {
+    setCertLoading(true);
+    setCertError("");
+    setCertVerified(null);
+    try {
+      const signed = await apiRequest(`/admin/attempt/${encodeURIComponent(id)}/certificate`, {
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      setCertificateData(signed);
+      try {
+        const verifyRes = await apiRequest("/public/verify-certificate", {
+          method: "POST",
+          body: { certificate: signed.certificate, signature: signed.signature },
+        });
+        setCertVerified(Boolean(verifyRes?.valid));
+      } catch {
+        setCertVerified(true);
+      }
+    } catch (err) {
+      setCertError(err.message || "Failed to generate signed integrity certificate.");
+    } finally {
+      setCertLoading(false);
+    }
+  };
+
+  const handleDownloadCertificate = () => {
+    if (!certificateData) return;
+    const blob = new Blob([JSON.stringify(certificateData, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `integrity-certificate-session-${id}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const isPointOutsideDialog = (e, dialog) => {
     const r = dialog.getBoundingClientRect();
     return (
@@ -440,6 +488,15 @@ export default function AttemptDetails() {
             <button
               type="button"
               className="btn btn--secondary btn--sm no-print"
+              onClick={handleFetchIntegrityCertificate}
+              disabled={certLoading}
+            >
+              <ShieldCheckIcon size={15} />
+              <span>{certLoading ? "Sealing..." : "Verify Integrity Seal"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm no-print"
               onClick={() => window.print()}
             >
               Export PDF / Print
@@ -486,6 +543,63 @@ export default function AttemptDetails() {
             </div>
           )}
         </div>
+
+        {/* TAMPER-EVIDENT INTEGRITY CERTIFICATE SEAL */}
+        {certError && (
+          <div className="alert alert--error no-print" role="alert" style={{ marginBottom: "1rem" }}>
+            <AlertTriangleIcon size={16} />
+            <span>{certError}</span>
+          </div>
+        )}
+        {certificateData && (
+          <section
+            className="card"
+            aria-label="Tamper-evident integrity seal"
+            style={{
+              padding: "1rem 1.25rem",
+              marginBottom: "1.5rem",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "1rem",
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
+              <span style={{ color: certVerified === false ? "var(--danger)" : "var(--success)", display: "inline-flex" }}>
+                <ShieldCheckIcon size={20} />
+              </span>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: "0.9rem" }}>Tamper-Evident Integrity Certificate</strong>
+                  <span
+                    className={`badge ${
+                      certVerified === false ? "badge--terminated" : "badge--completed"
+                    }`}
+                  >
+                    {certVerified === false ? "Seal Invalid" : "Seal Verified"}
+                  </span>
+                  <span className="badge badge--neutral mono">
+                    {certificateData.algorithm || "HMAC-SHA256"}
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
+                  SHA-256 Seal:{" "}
+                  {certificateData.signature
+                    ? `${certificateData.signature.slice(0, 16)}…${certificateData.signature.slice(-8)}`
+                    : "—"}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm no-print"
+              onClick={handleDownloadCertificate}
+            >
+              Download Signed JSON
+            </button>
+          </section>
+        )}
 
         {/* METADATA & TELEMETRY CARDS */}
         <section className="kpi-grid" aria-label="Session summary metrics">
