@@ -24,6 +24,10 @@ from services.exam_service import (
     update_exam_with_questions,
     validate_exam_id,
 )
+from services.import_service import (
+    get_import_template,
+    parse_and_validate_import,
+)
 from services.proctoring_service import clear_attempt_state, flush_pending_frames
 
 from routes import api_error
@@ -260,6 +264,198 @@ def admin_grade_attempt(attempt_id):
 @require_role("admin")
 def admin_list_exams():
     return jsonify({"exams": list_available_exams(include_inactive=True)})
+
+
+def _extract_import_request():
+    """Extract (content, fmt, overrides, mode, force) from JSON or multipart form request."""
+    if request.files and "file" in request.files:
+        uploaded = request.files["file"]
+        raw_bytes = uploaded.read()
+        try:
+            content = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Uploaded file must be UTF-8 encoded text") from exc
+        data = request.form or {}
+    else:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError("Request body must be a JSON object or multipart file upload")
+        content = data.get("content")
+        if not isinstance(content, str):
+            raise ValueError("'content' string or uploaded 'file' is required")
+
+    fmt = str(data.get("format") or "auto").strip().lower() or "auto"
+    mode = str(data.get("mode") or "create").strip().lower() or "create"
+    force_raw = data.get("force", False)
+    if isinstance(force_raw, str):
+        force = force_raw.strip().lower() in ("true", "1", "yes")
+    else:
+        force = bool(force_raw)
+
+    overrides = {}
+    for key in ("exam_id", "title", "description", "duration_seconds", "pool_size"):
+        val = data.get(key)
+        if val is not None and str(val).strip() != "":
+            if key in ("duration_seconds", "pool_size"):
+                try:
+                    overrides[key] = int(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be an integer") from exc
+            else:
+                overrides[key] = val
+    if "shuffle_options" in data and data.get("shuffle_options") is not None:
+        so = data.get("shuffle_options")
+        if isinstance(so, str):
+            overrides["shuffle_options"] = so.strip().lower() in ("true", "1", "yes")
+        else:
+            overrides["shuffle_options"] = bool(so)
+
+    return content, fmt, overrides, mode, force
+
+
+@admin_bp.route("/exams/import/template", methods=["GET"])
+@require_auth
+@require_role("admin")
+def admin_import_template():
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    try:
+        content, mimetype, filename = get_import_template(fmt)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    return Response(
+        content,
+        mimetype=mimetype,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@admin_bp.route("/exams/import/preview", methods=["POST"])
+@require_auth
+@require_role("admin")
+def admin_import_preview():
+    try:
+        content, fmt, overrides, _mode, _force = _extract_import_request()
+        preview = parse_and_validate_import(content, fmt=fmt)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    merged_meta = dict(preview.get("exam_meta") or {})
+    merged_meta.update(overrides)
+    preview["exam_meta"] = merged_meta
+    return jsonify(preview)
+
+
+@admin_bp.route("/exams/import", methods=["POST"])
+@require_auth
+@require_role("admin")
+def admin_import_commit():
+    try:
+        content, fmt, overrides, mode, force = _extract_import_request()
+        if mode not in ("create", "append", "replace"):
+            return api_error(
+                400,
+                "VALIDATION_ERROR",
+                f"Invalid import mode '{mode}'. Expected 'create', 'append', or 'replace'.",
+            )
+        preview = parse_and_validate_import(content, fmt=fmt)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    if preview["error_count"] > 0 or preview["valid_count"] == 0:
+        msg = (
+            f"Import validation failed with {preview['error_count']} error(s)."
+            if preview["error_count"] > 0
+            else "No valid questions found to import."
+        )
+        return jsonify({
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": msg,
+                "errors": preview["errors"],
+            }
+        }), 400
+
+    merged_meta = dict(preview.get("exam_meta") or {})
+    merged_meta.update(overrides)
+    raw_exam_id = merged_meta.get("exam_id")
+    try:
+        cleaned_id = validate_exam_id(raw_exam_id)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    imported_questions = preview["questions"]
+
+    if mode == "create":
+        if exam_exists(cleaned_id, require_active=False):
+            return api_error(
+                409,
+                "EXAM_ALREADY_EXISTS",
+                f"Exam '{cleaned_id}' already exists. Use mode='append' or mode='replace' to modify it.",
+            )
+        try:
+            created = create_exam_with_questions(
+                exam_id=cleaned_id,
+                title=merged_meta.get("title") or cleaned_id,
+                description=merged_meta.get("description", ""),
+                duration_seconds=merged_meta.get("duration_seconds", 1800),
+                questions=imported_questions,
+                pool_size=merged_meta.get("pool_size"),
+                shuffle_options=bool(merged_meta.get("shuffle_options", False)),
+            )
+        except ExamAlreadyExistsError as exc:
+            return api_error(409, "EXAM_ALREADY_EXISTS", str(exc))
+        except ValueError as exc:
+            return api_error(400, "VALIDATION_ERROR", str(exc))
+
+        return jsonify({
+            "exam": created,
+            "imported_count": len(imported_questions),
+            "format_detected": preview["format_detected"],
+            "mode": "create",
+        }), 201
+
+    # append or replace mode
+    existing = get_exam_detail(cleaned_id, include_answers=True)
+    if existing is None:
+        return api_error(404, "EXAM_NOT_FOUND", f"Exam '{cleaned_id}' not found")
+
+    if mode == "replace" and not force:
+        ongoing_count = count_ongoing_attempts_for_exam(cleaned_id)
+        if ongoing_count > 0:
+            return api_error(
+                409,
+                "ONGOING_ATTEMPTS",
+                f"Cannot replace questions on exam '{cleaned_id}' while {ongoing_count} attempt(s) are in progress. Pass force=true to override.",
+            )
+
+    if mode == "append":
+        combined_questions = list(existing.get("questions") or []) + imported_questions
+    else:
+        combined_questions = imported_questions
+
+    try:
+        updated = update_exam_with_questions(
+            exam_id=cleaned_id,
+            title=overrides.get("title", existing["title"]),
+            description=overrides.get("description", existing.get("description", "")),
+            duration_seconds=overrides.get("duration_seconds", existing["duration_seconds"]),
+            questions=combined_questions,
+            is_active=existing.get("is_active", True),
+            pool_size=overrides.get("pool_size", existing.get("pool_size")),
+            shuffle_options=bool(overrides.get("shuffle_options", existing.get("shuffle_options", False))),
+        )
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+    except LookupError as exc:
+        return api_error(404, "EXAM_NOT_FOUND", str(exc))
+
+    return jsonify({
+        "exam": updated,
+        "imported_count": len(imported_questions),
+        "format_detected": preview["format_detected"],
+        "mode": mode,
+    })
 
 
 @admin_bp.route("/exams/<exam_id>", methods=["GET"])

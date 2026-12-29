@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AppHeader from "../components/AppHeader";
 import ConfirmDialog from "../components/ConfirmDialog";
+import ExamImportModal from "../components/ExamImportModal";
 import {
   AlertTriangleIcon,
   ArchiveIcon,
@@ -122,6 +123,7 @@ export default function AdminDashboard() {
   const [archiveTarget, setArchiveTarget] = useState(null);
   const [archivingExam, setArchivingExam] = useState(false);
   const [pendingForceUpdate, setPendingForceUpdate] = useState(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   // Server-paginated attempts & global KPI state
   const [attempts, setAttempts] = useState([]);
@@ -1050,16 +1052,26 @@ export default function AdminDashboard() {
                     Manage active and archived assessments available to students during check-in.
                   </p>
                 </div>
-                {editingExamId && (
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
                   <button
                     type="button"
                     className="btn btn--secondary btn--sm"
-                    onClick={handleResetBuilder}
+                    onClick={() => setImportModalOpen(true)}
                   >
                     <PlusIcon size={14} />
-                    <span>New Exam</span>
+                    <span>Import Questions</span>
                   </button>
-                )}
+                  {editingExamId && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--sm"
+                      onClick={handleResetBuilder}
+                    >
+                      <PlusIcon size={14} />
+                      <span>New Exam</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="exams-table-caption">
@@ -1985,6 +1997,31 @@ export default function AdminDashboard() {
           if (!savingExam) setPendingForceUpdate(null);
         }}
       />
+      {/* BULK IMPORT QUESTIONS MODAL */}
+      {importModalOpen && (
+        <ExamImportModal
+          open={importModalOpen}
+          exams={exams}
+          onClose={() => setImportModalOpen(false)}
+          onUnauthorized={() => navigate("/", { replace: true })}
+          onImported={async (result) => {
+            setImportModalOpen(false);
+            const count = result?.imported_count ?? result?.exam?.question_count ?? 0;
+            const targetTitle = result?.exam?.title || result?.exam?.exam_id || "exam";
+            const verb =
+              result?.mode === "append"
+                ? "Appended"
+                : result?.mode === "replace"
+                ? "Replaced questions in"
+                : "Imported";
+            setError("");
+            setNotice(
+              `${verb} "${targetTitle}" (${count} question${count === 1 ? "" : "s"} from ${result?.format_detected || "file"}).`
+            );
+            await fetchExams();
+          }}
+        />
+      )}
     </div>
   );
 }
