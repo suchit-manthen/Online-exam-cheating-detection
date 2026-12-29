@@ -521,89 +521,13 @@ export default function FaceVerify() {
           <div>
             <h1 className="page-title">Pre-Exam Identity Verification</h1>
             <p className="page-subtitle">
-              Select your assessment and complete multi-frame liveness verification before entering fullscreen exam mode.
+              Center your face in the camera below to complete multi-frame liveness verification, or switch assessments underneath.
             </p>
           </div>
           {attemptId && (
             <span className="badge badge--ongoing mono">Session #{attemptId}</span>
           )}
         </div>
-
-        {/* ACCESSIBLE EXAM SELECTOR (when no active attempt is locked in) */}
-        {!initializing && !resumableAttempt && (
-          <section className="card" style={{ padding: "1.25rem", marginBottom: "1.5rem" }} aria-label="Available assessments">
-            {hasSelectableExams ? (
-              <fieldset className="options-fieldset">
-                <legend className="form-label" style={{ marginBottom: "0.75rem", fontSize: "0.9375rem", color: "var(--text-primary)" }}>
-                  {attemptId ? "Active Assessment" : "Choose Your Assessment"}
-                </legend>
-                <div className="exam-selector-grid">
-                  {displayedExams.map((exam) => {
-                    const isSelected = selectedExamId === exam.exam_id;
-                    const inputId = `exam-choice-${exam.exam_id}`;
-                    const mins = exam.duration_seconds ? Math.round(exam.duration_seconds / 60) : 30;
-                    const isBlocked = !attemptId && Boolean(blockedExamIds[exam.exam_id]);
-                    const isArchived = exam.is_active === false;
-
-                    return (
-                      <label
-                        key={exam.exam_id}
-                        htmlFor={inputId}
-                        className={`exam-option-card ${isSelected ? "exam-option-card--selected" : ""}`}
-                      >
-                        <input
-                          id={inputId}
-                          type="radio"
-                          name="selected-exam"
-                          value={exam.exam_id}
-                          checked={isSelected}
-                          disabled={verifying || Boolean(attemptId)}
-                          onChange={() => {
-                            setSelectedExamId(exam.exam_id);
-                            setExamMeta(exam);
-                            setError(blockedExamIds[exam.exam_id] || "");
-                          }}
-                          className="visually-hidden"
-                        />
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", width: "100%" }}>
-                          <strong className="exam-option-title">{exam.title}</strong>
-                          <div style={{ display: "flex", gap: "0.375rem", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                            {isArchived && <span className="badge badge--flagged">Archived</span>}
-                            {isBlocked && <span className="badge badge--terminated">Unavailable</span>}
-                            {isSelected && <span className="badge badge--ongoing">Selected</span>}
-                          </div>
-                        </div>
-                        {exam.description && (
-                          <p className="exam-option-desc">{exam.description}</p>
-                        )}
-                        <div className="exam-option-meta">
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                            <ClockIcon size={14} />
-                            {mins} min
-                          </span>
-                          <span>{exam.question_count ?? 0} questions</span>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
-            ) : (
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
-                <div>
-                  <strong style={{ color: "var(--text-primary)" }}>No active assessments available</strong>
-                  <p style={{ margin: "0.25rem 0 0", fontSize: "0.85rem", color: "var(--text-muted)" }}>
-                    Contact your administrator to publish an assessment, or refresh to check again.
-                  </p>
-                </div>
-                <button type="button" className="btn btn--secondary btn--sm" onClick={() => initializeSession()}>
-                  <RefreshIcon size={14} />
-                  <span>Refresh Exams</span>
-                </button>
-              </div>
-            )}
-          </section>
-        )}
 
         <div className="verify-grid">
           {/* LEFT: CAMERA CAPTURE CARD */}
@@ -786,7 +710,7 @@ export default function FaceVerify() {
               </h2>
               <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", margin: "0 0 1rem" }}>
                 {selectedExam?.description ||
-                  "Proctored multiple-choice assessment graded automatically on submission."}
+                  "Proctored assessment graded on submission."}
               </p>
 
               <div style={{ display: "flex", gap: "1rem", fontSize: "0.8125rem", color: "var(--text-secondary)", flexWrap: "wrap" }}>
@@ -794,7 +718,7 @@ export default function FaceVerify() {
                   <ClockIcon size={15} />
                   {durationMinutes} minutes
                 </span>
-                <span>{selectedExam?.question_count ?? 0} multiple-choice questions</span>
+                <span>{selectedExam?.question_count ?? 0} questions</span>
               </div>
             </section>
 
@@ -858,6 +782,82 @@ export default function FaceVerify() {
             </section>
           </aside>
         </div>
+
+        {/* ACCESSIBLE EXAM SELECTOR (positioned below camera so face verification stays above the fold) */}
+        {!initializing && !resumableAttempt && (
+          <section className="card" style={{ padding: "1.25rem", marginTop: "1.5rem" }} aria-label="Available assessments">
+            {hasSelectableExams ? (
+              <fieldset className="options-fieldset">
+                <legend className="form-label" style={{ marginBottom: "0.75rem", fontSize: "0.9375rem", color: "var(--text-primary)" }}>
+                  {attemptId ? "Active Assessment" : "Choose Your Assessment"}
+                </legend>
+                <div className="exam-selector-grid">
+                  {displayedExams.map((exam) => {
+                    const isSelected = selectedExamId === exam.exam_id;
+                    const inputId = `exam-choice-${exam.exam_id}`;
+                    const mins = exam.duration_seconds ? Math.round(exam.duration_seconds / 60) : 30;
+                    const isBlocked = !attemptId && Boolean(blockedExamIds[exam.exam_id]);
+                    const isArchived = exam.is_active === false;
+
+                    return (
+                      <label
+                        key={exam.exam_id}
+                        htmlFor={inputId}
+                        className={`exam-option-card ${isSelected ? "exam-option-card--selected" : ""}`}
+                      >
+                        <input
+                          id={inputId}
+                          type="radio"
+                          name="selected-exam"
+                          value={exam.exam_id}
+                          checked={isSelected}
+                          disabled={verifying || Boolean(attemptId)}
+                          onChange={() => {
+                            setSelectedExamId(exam.exam_id);
+                            setExamMeta(exam);
+                            setError(blockedExamIds[exam.exam_id] || "");
+                          }}
+                          className="visually-hidden"
+                        />
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", width: "100%" }}>
+                          <strong className="exam-option-title">{exam.title}</strong>
+                          <div style={{ display: "flex", gap: "0.375rem", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            {isArchived && <span className="badge badge--flagged">Archived</span>}
+                            {isBlocked && <span className="badge badge--terminated">Unavailable</span>}
+                            {isSelected && <span className="badge badge--ongoing">Selected</span>}
+                          </div>
+                        </div>
+                        {exam.description && (
+                          <p className="exam-option-desc">{exam.description}</p>
+                        )}
+                        <div className="exam-option-meta">
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <ClockIcon size={14} />
+                            {mins} min
+                          </span>
+                          <span>{exam.question_count ?? 0} questions</span>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            ) : (
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
+                <div>
+                  <strong style={{ color: "var(--text-primary)" }}>No active assessments available</strong>
+                  <p style={{ margin: "0.25rem 0 0", fontSize: "0.85rem", color: "var(--text-muted)" }}>
+                    Contact your administrator to publish an assessment, or refresh to check again.
+                  </p>
+                </div>
+                <button type="button" className="btn btn--secondary btn--sm" onClick={() => initializeSession()}>
+                  <RefreshIcon size={14} />
+                  <span>Refresh Exams</span>
+                </button>
+              </div>
+            )}
+          </section>
+        )}
       </main>
     </div>
   );
