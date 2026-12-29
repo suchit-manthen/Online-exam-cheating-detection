@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import BrandLogo from "../components/BrandLogo";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
-  ShieldCheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
 } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
 import { apiRequest } from "../config/api";
@@ -15,17 +17,27 @@ function formatTimestamp(iso) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function formatDateParts(iso) {
+  if (!iso) return { date: "—", time: "" };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { date: iso, time: "" };
+  return {
+    date: d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }),
+    time: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+  };
+}
+
 function formatDateTime(iso) {
   if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const { date, time } = formatDateParts(iso);
+  return time ? `${date} · ${time}` : date;
+}
+
+function getCumulativeRiskColor(score) {
+  const n = Number(score || 0);
+  if (n >= 30) return "var(--danger)";
+  if (n >= 10) return "var(--warning)";
+  return "var(--text-secondary)";
 }
 
 function getEventBadgeClass(rawType) {
@@ -105,14 +117,27 @@ function isPointOutsideDialog(event, dialogEl) {
 
 export default function SharedReport() {
   const { token } = useParams();
+  const navigate = useNavigate();
 
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [selectedEvidence, setSelectedEvidence] = useState(null);
+  const [openingDemo, setOpeningDemo] = useState(false);
+  const [selectedEvidenceIndex, setSelectedEvidenceIndex] = useState(-1);
 
   const lightboxRef = useRef(null);
   const backdropPressRef = useRef(false);
+
+  const events = useMemo(
+    () => (Array.isArray(report?.events) ? report.events : []),
+    [report]
+  );
+  const snapshotEvents = useMemo(
+    () => events.filter((e) => Boolean(e?.evidence_url)),
+    [events]
+  );
+  const selectedEvidence =
+    selectedEvidenceIndex >= 0 ? snapshotEvents[selectedEvidenceIndex] || null : null;
 
   useEffect(() => {
     document.title = report
@@ -129,6 +154,21 @@ export default function SharedReport() {
       dialog.close?.();
     }
   }, [selectedEvidence]);
+
+  useEffect(() => {
+    if (!selectedEvidence) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "ArrowLeft" && selectedEvidenceIndex > 0) {
+        e.preventDefault();
+        setSelectedEvidenceIndex((idx) => Math.max(0, idx - 1));
+      } else if (e.key === "ArrowRight" && selectedEvidenceIndex < snapshotEvents.length - 1) {
+        e.preventDefault();
+        setSelectedEvidenceIndex((idx) => Math.min(snapshotEvents.length - 1, idx + 1));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedEvidence, selectedEvidenceIndex, snapshotEvents.length]);
 
   const loadReport = useCallback(async () => {
     if (!token) {
@@ -157,18 +197,29 @@ export default function SharedReport() {
     loadReport();
   }, [loadReport]);
 
-  const events = Array.isArray(report?.events) ? report.events : [];
+  const openSampleReport = async () => {
+    if (openingDemo) return;
+    setOpeningDemo(true);
+    try {
+      const res = await apiRequest("/public/demo-report-token", { auth: false });
+      if (res?.token) {
+        navigate(`/report/${res.token}`, { replace: true });
+      }
+    } catch {
+      // Keep current error screen visible if demo endpoint is unavailable
+    } finally {
+      setOpeningDemo(false);
+    }
+  };
+
   let runningScore = 0;
+  const startedParts = formatDateParts(report?.started_at);
 
   return (
     <div className="page-shell">
       <header className="app-header">
-        <div className="brand-link">
-          <span className="brand-mark">
-            <ShieldCheckIcon size={18} />
-          </span>
-          <span>SecureExam</span>
-          <span className="brand-tag">Shared Audit Report</span>
+        <div className="app-header__left">
+          <BrandLogo to="/" sectionLabel="Shared Audit Report" />
         </div>
 
         <div className="header-actions no-print">
@@ -194,16 +245,35 @@ export default function SharedReport() {
         )}
 
         {!loading && error && (
-          <section className="card" style={{ padding: "2rem" }}>
-            <div className="alert alert--error" role="alert" style={{ marginBottom: "0.75rem" }}>
+          <section className="card" style={{ padding: "2rem", maxWidth: 560, margin: "2rem auto" }}>
+            <h1 className="page-title" style={{ fontSize: "1.35rem", margin: "0 0 0.875rem" }}>
+              Report Unavailable
+            </h1>
+            <div className="alert alert--error" role="alert" style={{ marginBottom: "0.875rem" }}>
               <AlertTriangleIcon size={18} />
               <span>{error}</span>
             </div>
-            <p style={{ margin: 0, fontSize: "0.875rem", color: "var(--text-muted)" }}>
+            <p style={{ margin: "0 0 1.25rem", fontSize: "0.875rem", color: "var(--text-muted)" }}>
               Shared integrity reports are cryptographically signed and time-limited. Ask the
               exam administrator or partner integration to generate a fresh link if this one has
               expired.
             </p>
+            <div style={{ display: "flex", gap: "0.625rem", flexWrap: "wrap" }}>
+              <Link to="/" className="btn btn--primary">
+                Return to SecureExam
+              </Link>
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={openSampleReport}
+                disabled={openingDemo}
+              >
+                {openingDemo ? "Opening Sample..." : "Try Sample Audit Report"}
+              </button>
+              <Link to="/login" className="btn btn--ghost">
+                Sign In
+              </Link>
+            </div>
           </section>
         )}
 
@@ -258,14 +328,7 @@ export default function SharedReport() {
                 <p className="kpi-label">Integrity Risk Score</p>
                 <p
                   className="kpi-value mono"
-                  style={{
-                    color:
-                      Number(report.cheating_score || 0) >= 30
-                        ? "var(--danger)"
-                        : Number(report.cheating_score || 0) >= 18
-                        ? "var(--warning)"
-                        : "var(--success)",
-                  }}
+                  style={{ color: getCumulativeRiskColor(report.cheating_score) }}
                 >
                   {report.cheating_score ?? 0} pts
                 </p>
@@ -277,7 +340,7 @@ export default function SharedReport() {
 
               <div className="card kpi-card">
                 <p className="kpi-label">Identity &amp; Liveness</p>
-                <p className="kpi-value" style={{ fontSize: "1.25rem" }}>
+                <p className="kpi-value" style={{ fontSize: "1.2rem" }}>
                   {report.face_registered ? "Face Enrolled" : "Not Enrolled"}
                 </p>
                 <span className="kpi-meta">
@@ -298,8 +361,9 @@ export default function SharedReport() {
 
               <div className="card kpi-card">
                 <p className="kpi-label">Session Window</p>
-                <p className="kpi-value" style={{ fontSize: "0.95rem", lineHeight: 1.35 }}>
-                  {formatDateTime(report.started_at)}
+                <p className="kpi-value kpi-value--date">
+                  <span>{startedParts.date}</span>
+                  {startedParts.time && <span className="kpi-date-time mono">{startedParts.time}</span>}
                 </p>
                 <span className="kpi-meta">
                   Ended: {report.ended_at ? formatDateTime(report.ended_at) : "In progress"}
@@ -339,7 +403,7 @@ export default function SharedReport() {
             )}
 
             {/* CHRONOLOGICAL EVENT TIMELINE */}
-            <section aria-labelledby="shared-timeline-heading">
+            <section aria-labelledby="shared-timeline-heading" style={{ width: "100%" }}>
               <h2
                 id="shared-timeline-heading"
                 style={{ fontSize: "1.0625rem", margin: "0 0 0.875rem" }}
@@ -372,17 +436,13 @@ export default function SharedReport() {
                     {events.length > 0 ? (
                       events.map((e, i) => {
                         runningScore += Number(e.weight || 0);
-                        const scoreColor =
-                          runningScore >= 30
-                            ? "var(--danger)"
-                            : runningScore >= 18
-                            ? "var(--warning)"
-                            : "var(--success)";
+                        const scoreColor = getCumulativeRiskColor(runningScore);
                         const detailsSummary = formatEventDetailsSummary(e.details);
+                        const snapIdx = e.evidence_url ? snapshotEvents.indexOf(e) : -1;
 
                         return (
                           <tr key={`${e.time || "evt"}-${i}`}>
-                            <th scope="row" className="mono">
+                            <th scope="row" className="mono" style={{ whiteSpace: "nowrap" }}>
                               {formatTimestamp(e.time)}
                             </th>
                             <td data-label="Event Type">
@@ -400,7 +460,7 @@ export default function SharedReport() {
                                 {detailsSummary && (
                                   <span
                                     className="mono"
-                                    style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}
+                                    style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}
                                   >
                                     {detailsSummary}
                                   </span>
@@ -413,7 +473,7 @@ export default function SharedReport() {
                                   <button
                                     type="button"
                                     className="evidence-thumb-btn no-print"
-                                    onClick={() => setSelectedEvidence(e)}
+                                    onClick={() => setSelectedEvidenceIndex(snapIdx)}
                                   >
                                     <img
                                       src={e.evidence_url}
@@ -439,7 +499,7 @@ export default function SharedReport() {
                               )}
                             </td>
                             <td data-label="Weight">
-                              <span className="badge badge--neutral mono">+{e.weight ?? 0}</span>
+                              <span className="meta-tag mono">+{e.weight ?? 0}</span>
                             </td>
                             <td data-label="Cumulative Risk" className="cell-right">
                               <strong className="mono" style={{ color: scoreColor }}>
@@ -475,10 +535,10 @@ export default function SharedReport() {
               ref={lightboxRef}
               className="modal-dialog evidence-lightbox-dialog"
               aria-labelledby="shared-evidence-lightbox-title"
-              onClose={() => setSelectedEvidence(null)}
+              onClose={() => setSelectedEvidenceIndex(-1)}
               onCancel={(e) => {
                 e.preventDefault();
-                setSelectedEvidence(null);
+                setSelectedEvidenceIndex(-1);
               }}
               onPointerDown={(e) => {
                 if (lightboxRef.current) {
@@ -491,7 +551,7 @@ export default function SharedReport() {
                   lightboxRef.current &&
                   isPointOutsideDialog(e, lightboxRef.current)
                 ) {
-                  setSelectedEvidence(null);
+                  setSelectedEvidenceIndex(-1);
                 }
                 backdropPressRef.current = false;
               }}
@@ -499,31 +559,37 @@ export default function SharedReport() {
               {selectedEvidence && (
                 <>
                   <div className="modal-body">
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "0.75rem",
-                        flexWrap: "wrap",
-                        marginBottom: "0.375rem",
-                      }}
-                    >
-                      <h2
-                        id="shared-evidence-lightbox-title"
-                        className="modal-title"
-                        style={{ margin: 0 }}
+                    <div className="modal-head-row">
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
+                        <h2
+                          id="shared-evidence-lightbox-title"
+                          className="modal-title"
+                          style={{ margin: 0 }}
+                        >
+                          {String(selectedEvidence.event_type || "").replace(/_/g, " ")}
+                        </h2>
+                        <span className="meta-tag mono">
+                          +{selectedEvidence.weight ?? 0} pts
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="modal-close-btn"
+                        onClick={() => setSelectedEvidenceIndex(-1)}
+                        aria-label="Close snapshot preview"
                       >
-                        {String(selectedEvidence.event_type || "").replace(/_/g, " ")}
-                      </h2>
-                      <span className="badge badge--neutral mono">
-                        +{selectedEvidence.weight ?? 0} pts
-                      </span>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                        </svg>
+                      </button>
                     </div>
-                    <p className="modal-desc" style={{ marginBottom: "1rem" }}>
+                    <p className="modal-desc" style={{ margin: "0.375rem 0 1rem" }}>
                       Captured at {formatTimestamp(selectedEvidence.time)}
                       {selectedEvidence.details?.confidence !== undefined
                         ? ` • confidence ${(Number(selectedEvidence.details.confidence) * 100).toFixed(1)}%`
+                        : ""}
+                      {snapshotEvents.length > 1
+                        ? ` • Snapshot ${selectedEvidenceIndex + 1} of ${snapshotEvents.length}`
                         : ""}
                     </p>
                     <div className="evidence-lightbox-frame">
@@ -534,11 +600,37 @@ export default function SharedReport() {
                       />
                     </div>
                   </div>
-                  <div className="modal-actions">
+                  <div className="modal-actions modal-actions--split">
+                    <div style={{ display: "flex", gap: "0.5rem" }}>
+                      {snapshotEvents.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn--secondary btn--sm"
+                            disabled={selectedEvidenceIndex <= 0}
+                            onClick={() => setSelectedEvidenceIndex((i) => Math.max(0, i - 1))}
+                          >
+                            <ChevronLeftIcon size={15} />
+                            <span>Prev</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--secondary btn--sm"
+                            disabled={selectedEvidenceIndex >= snapshotEvents.length - 1}
+                            onClick={() =>
+                              setSelectedEvidenceIndex((i) => Math.min(snapshotEvents.length - 1, i + 1))
+                            }
+                          >
+                            <span>Next</span>
+                            <ChevronRightIcon size={15} />
+                          </button>
+                        </>
+                      )}
+                    </div>
                     <button
                       type="button"
                       className="btn btn--primary"
-                      onClick={() => setSelectedEvidence(null)}
+                      onClick={() => setSelectedEvidenceIndex(-1)}
                       autoFocus
                     >
                       Close

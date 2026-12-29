@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { API_BASE, apiRequest } from "../config/api";
 import { authHeaders } from "../utils/auth";
+import FileDropzone from "./FileDropzone";
 import { AlertTriangleIcon, CheckCircleIcon } from "./Icons";
 
 const FORMAT_OPTIONS = [
@@ -241,14 +242,27 @@ export default function ExamImportModal({ open, exams = [], onClose, onImported,
       onCancel={handleCancelEvent}
     >
       <div className="modal-body" style={{ display: "grid", gap: "1rem" }}>
-        <div>
-          <h2 id={titleId} className="modal-title">
-            Bulk Import Questions
-          </h2>
-          <p id={descId} className="modal-desc">
-            Import question banks from CSV (Excel-compatible), JSON, IMS QTI XML, or Moodle XML.
-            Validate and preview every row before committing.
-          </p>
+        <div className="modal-head-row">
+          <div>
+            <h2 id={titleId} className="modal-title" style={{ margin: 0 }}>
+              Bulk Import Questions
+            </h2>
+            <p id={descId} className="modal-desc" style={{ marginTop: "0.25rem" }}>
+              Import question banks from CSV (Excel-compatible), JSON, IMS QTI XML, or Moodle XML.
+              Validate and preview every row before committing.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="modal-close-btn"
+            onClick={handleClose}
+            disabled={validating || importing}
+            aria-label="Close bulk import dialog"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            </svg>
+          </button>
         </div>
 
         {/* Templates & Format */}
@@ -312,16 +326,18 @@ export default function ExamImportModal({ open, exams = [], onClose, onImported,
           <label htmlFor="import-file-input" className="form-label">
             Upload File (.csv, .json, .xml)
           </label>
-          <input
+          <FileDropzone
             id="import-file-input"
-            type="file"
             accept=".csv,.json,.xml,text/csv,application/json,application/xml,text/xml"
-            className="form-input"
+            fileName={fileName}
+            hint="Drag & drop or click to upload .csv, .json, or .xml"
             onChange={handleFileChange}
+            onClear={() => {
+              setFileName("");
+              setContent("");
+              setPreview(null);
+            }}
           />
-          {fileName && (
-            <span className="form-hint mono">Loaded file: {fileName}</span>
-          )}
         </div>
 
         <div className="form-field" style={{ marginBlockEnd: 0 }}>
@@ -550,7 +566,7 @@ export default function ExamImportModal({ open, exams = [], onClose, onImported,
         )}
       </div>
 
-      <div className="modal-actions" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+      <div className="modal-actions modal-sticky-footer" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
         <button
           type="button"
           className="btn btn--secondary"

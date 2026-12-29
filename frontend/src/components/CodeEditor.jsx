@@ -27,6 +27,7 @@ export default function CodeEditor({
   const [running, setRunning] = useState(false);
   const [runResult, setRunResult] = useState(null);
   const [runError, setRunError] = useState("");
+  const [activeSampleIdx, setActiveSampleIdx] = useState(0);
 
   const textareaRef = useRef(null);
   const gutterRef = useRef(null);
@@ -86,6 +87,8 @@ export default function CodeEditor({
   };
 
   const sampleList = Array.isArray(sampleTestCases) ? sampleTestCases : [];
+  const safeSampleIdx = Math.min(activeSampleIdx, Math.max(0, sampleList.length - 1));
+  const activeSample = sampleList[safeSampleIdx] || null;
 
   return (
     <div className="code-editor-shell">
@@ -94,7 +97,7 @@ export default function CodeEditor({
           <label htmlFor={id} className="form-label" style={{ margin: 0 }}>
             {label}
           </label>
-          <span className="badge badge--neutral mono" data-testid="code-language-badge">
+          <span className="meta-tag mono" data-testid="code-language-badge">
             {language || "python"}
           </span>
           {(sampleList.length > 0 || hiddenTestCount > 0) && (
@@ -155,42 +158,47 @@ export default function CodeEditor({
         />
       </div>
 
-      {sampleList.length > 0 && !runResult && (
-        <div className="code-sample-preview">
-          <div style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "0.4rem" }}>
-            Sample Test Cases
+      {sampleList.length > 0 && !runResult && activeSample && (
+        <div className="code-console-panel">
+          <div className="code-console-header">
+            <span className="code-console-title">Sample Test Cases</span>
+            <div className="code-case-tabs" role="tablist" aria-label="Sample test cases">
+              {sampleList.map((_, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  role="tab"
+                  aria-selected={safeSampleIdx === idx}
+                  className={`code-case-tab mono ${safeSampleIdx === idx ? "code-case-tab--active" : ""}`}
+                  onClick={() => setActiveSampleIdx(idx)}
+                >
+                  Sample #{idx + 1}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="code-test-list">
-            {sampleList.map((tc, idx) => (
-              <div key={idx} className="code-test-card">
-                <div className="code-test-card-header">
-                  <span className="badge badge--neutral mono">Sample #{idx + 1}</span>
-                </div>
-                <div className="code-io-grid">
-                  <div>
-                    <span className="code-io-label">Input</span>
-                    <pre className="code-io-pre mono">{tc.input || "(empty)"}</pre>
-                  </div>
-                  <div>
-                    <span className="code-io-label">Expected Output</span>
-                    <pre className="code-io-pre mono">{tc.expected_output || "(empty)"}</pre>
-                  </div>
-                </div>
-              </div>
-            ))}
+          <div className="code-io-grid">
+            <div>
+              <span className="code-io-label">Input</span>
+              <pre className="code-io-pre mono">{activeSample.input || "(empty)"}</pre>
+            </div>
+            <div>
+              <span className="code-io-label">Expected Output</span>
+              <pre className="code-io-pre mono">{activeSample.expected_output || "(empty)"}</pre>
+            </div>
           </div>
         </div>
       )}
 
       {runError && (
-        <div className="alert alert--error" role="alert" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+        <div className="alert alert--error" role="alert" style={{ marginTop: "0.5rem", marginBottom: 0 }}>
           <AlertTriangleIcon size={16} />
           <span>{runError}</span>
         </div>
       )}
 
       {runResult && (
-        <div className="code-test-results" role="region" aria-label="Sample test results">
+        <div className="code-console-panel" role="region" aria-label="Sample test results">
           <div className="code-test-summary">
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
               {runResult.passed === runResult.total && runResult.total > 0 ? (
@@ -208,14 +216,14 @@ export default function CodeEditor({
               </strong>
             </div>
             {runResult.backend && (
-              <span className="badge badge--neutral mono">{runResult.backend}</span>
+              <span className="meta-tag mono">{runResult.backend}</span>
             )}
           </div>
 
           {Array.isArray(runResult.results) && runResult.results.length > 0 ? (
-            <div className="code-test-list">
+            <div className="code-result-list">
               {runResult.results.map((r, i) => (
-                <div key={r.index ?? i} className="code-test-card">
+                <div key={r.index ?? i} className="code-result-row">
                   <div className="code-test-card-header">
                     <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
                       <span className="mono" style={{ fontWeight: 600, fontSize: "0.8125rem" }}>

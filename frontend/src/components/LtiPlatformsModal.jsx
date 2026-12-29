@@ -21,7 +21,7 @@ function getSyncBadgeClass(status) {
   return "badge--neutral";
 }
 
-export default function LtiPlatformsModal({ open, exams = [], onClose, onUnauthorized }) {
+export default function LtiPlatformsModal({ open, exams = [], onClose, onUnauthorized, inline = false }) {
   const dialogRef = useRef(null);
   const titleId = useId();
   const descId = useId();
@@ -53,6 +53,7 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
   const [defaultExamId, setDefaultExamId] = useState("");
 
   useEffect(() => {
+    if (inline) return;
     const el = dialogRef.current;
     if (!el) return;
     if (open && !el.open) {
@@ -60,7 +61,7 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
     } else if (!open && el.open) {
       el.close?.();
     }
-  }, [open]);
+  }, [open, inline]);
 
   const fetchLtiData = useCallback(async () => {
     setLoading(true);
@@ -200,28 +201,9 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
     onClose?.();
   };
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="modal-dialog"
-      style={{ maxWidth: "920px", width: "min(96vw, 920px)" }}
-      aria-labelledby={titleId}
-      aria-describedby={descId}
-      onCancel={(e) => {
-        e.preventDefault();
-        handleClose();
-      }}
-    >
-      <div className="modal-body" style={{ maxHeight: "82vh", overflowY: "auto" }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: "0.75rem",
-            marginBottom: "0.75rem",
-          }}
-        >
+  const innerContent = (
+      <div className={inline ? "admin-inline-panel" : "modal-body"} style={inline ? undefined : { maxHeight: "78vh", overflowY: "auto", paddingBottom: "1.75rem" }}>
+        <div className="modal-head-row" style={{ marginBottom: inline ? 0 : "0.75rem" }}>
           <div>
             <h2 id={titleId} className="modal-title" style={{ margin: 0 }}>
               LMS Integration (LTI 1.3)
@@ -231,15 +213,29 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
               verification, and Assignment &amp; Grade Services (AGS) grade passback.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={fetchLtiData}
-            disabled={loading}
-          >
-            <RefreshIcon size={14} />
-            <span>{loading ? "Loading..." : "Refresh"}</span>
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={fetchLtiData}
+              disabled={loading}
+            >
+              <RefreshIcon size={14} />
+              <span>{loading ? "Loading..." : "Refresh"}</span>
+            </button>
+            {!inline && (
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={handleClose}
+                aria-label="Close LTI integration dialog"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
 
         {notice && (
@@ -277,7 +273,7 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
                     style={{
                       flex: 1,
                       padding: "0.4rem 0.65rem",
-                      background: "var(--bg-surface-muted, #f8fafc)",
+                      background: "var(--bg-subtle)",
                       border: "1px solid var(--border)",
                       borderRadius: "var(--radius-sm)",
                       fontSize: "0.78rem",
@@ -308,13 +304,7 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
           <h3 style={{ fontSize: "0.95rem", margin: "0 0 0.75rem" }}>
             Register LTI 1.3 Platform
           </h3>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-              gap: "0.75rem",
-            }}
-          >
+          <div className="admin-form-grid-2">
             <div className="form-field" style={{ marginBlockEnd: 0 }}>
               <label htmlFor="lti-name" className="form-label">
                 Platform Name
@@ -614,8 +604,26 @@ export default function LtiPlatformsModal({ open, exams = [], onClose, onUnautho
           </div>
         </section>
       </div>
+  );
 
-      <div className="modal-actions">
+  if (inline) {
+    return innerContent;
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-dialog"
+      style={{ maxWidth: "920px", width: "min(96vw, 920px)" }}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      onCancel={(e) => {
+        e.preventDefault();
+        handleClose();
+      }}
+    >
+      {innerContent}
+      <div className="modal-actions modal-sticky-footer">
         <button type="button" className="btn btn--secondary" onClick={handleClose}>
           Close
         </button>

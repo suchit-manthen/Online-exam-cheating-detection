@@ -16,7 +16,7 @@ function createDefaultOrgForm() {
   return {
     slug: "",
     name: "",
-    brand_color: "#2563eb",
+    brand_color: "#1d4ed8",
     logo_url: "",
     proctoring_profile: "balanced",
     retention_days: 30,
@@ -24,7 +24,7 @@ function createDefaultOrgForm() {
   };
 }
 
-export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
+export default function OrgGovernanceModal({ open, onClose, onUnauthorized, inline = false }) {
   const dialogRef = useRef(null);
   const titleId = useId();
   const descId = useId();
@@ -42,9 +42,11 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
   const [purgeResult, setPurgeResult] = useState(null);
 
   const [error, setError] = useState("");
+  const [forbidden, setForbidden] = useState(false);
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
+    if (inline) return;
     const el = dialogRef.current;
     if (!el) return;
     if (open && !el.open) {
@@ -52,15 +54,17 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
     } else if (!open && el.open) {
       el.close?.();
     }
-  }, [open]);
+  }, [open, inline]);
 
   const fetchOrganizations = useCallback(async () => {
     setLoading(true);
     setError("");
+    setForbidden(false);
     try {
       const data = await apiRequest("/admin/organizations", { onUnauthorized });
       setOrgs(Array.isArray(data?.organizations) ? data.organizations : []);
     } catch (err) {
+      if (err?.status === 403) setForbidden(true);
       setError(err.message || "Failed to load organizations.");
     } finally {
       setLoading(false);
@@ -171,11 +175,11 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
         onUnauthorized,
       });
       setPurgeResult(res);
-      setNotice(
-        dryRun
-          ? `Dry-run preview: ${res.expired_attempts ?? 0} expired closed attempt(s), ${res.purged_embeddings ?? 0} face embedding(s), and ${res.purged_snapshots ?? 0} evidence snapshot(s) eligible for purge.`
-          : `Privacy purge complete: cleared ${res.purged_embeddings ?? 0} face embedding(s) and ${res.purged_snapshots ?? 0} evidence snapshot(s) across ${res.expired_attempts ?? 0} expired attempt(s).`
-      );
+      if (!dryRun) {
+        setNotice(
+          `Privacy purge complete: cleared ${res.purged_embeddings ?? 0} face embedding(s) and ${res.purged_snapshots ?? 0} evidence snapshot(s) across ${res.expired_attempts ?? 0} expired attempt(s).`
+        );
+      }
     } catch (err) {
       setError(err.message || "Failed to run biometric retention purge.");
     } finally {
@@ -188,28 +192,9 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
     onClose?.();
   };
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="modal-dialog"
-      style={{ maxWidth: "880px", width: "min(96vw, 880px)" }}
-      aria-labelledby={titleId}
-      aria-describedby={descId}
-      onCancel={(e) => {
-        e.preventDefault();
-        handleClose();
-      }}
-    >
-      <div className="modal-body" style={{ maxHeight: "82vh", overflowY: "auto" }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: "0.75rem",
-            marginBottom: "0.75rem",
-          }}
-        >
+  const innerContent = (
+      <div className={inline ? "admin-inline-panel" : "modal-body"} style={inline ? undefined : { maxHeight: "78vh", overflowY: "auto", paddingBottom: "1.75rem" }}>
+        <div className="modal-head-row" style={{ marginBottom: inline ? 0 : "0.75rem" }}>
           <div>
             <h2 id={titleId} className="modal-title" style={{ margin: 0 }}>
               Organizations, Branding &amp; Privacy Retention
@@ -219,15 +204,29 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
               automated retention purges for expired snapshots and face embeddings.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={fetchOrganizations}
-            disabled={loading}
-          >
-            <RefreshIcon size={14} />
-            <span>{loading ? "Loading..." : "Refresh"}</span>
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={fetchOrganizations}
+              disabled={loading}
+            >
+              <RefreshIcon size={14} />
+              <span>{loading ? "Loading..." : "Refresh"}</span>
+            </button>
+            {!inline && (
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={handleClose}
+                aria-label="Close organizations dialog"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
 
         {notice && (
@@ -244,6 +243,8 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
           </div>
         )}
 
+        {!forbidden && (
+        <>
         {/* CREATE / EDIT ORGANIZATION FORM */}
         <form
           onSubmit={handleSaveOrg}
@@ -272,14 +273,7 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
             )}
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-              gap: "0.75rem",
-              marginBottom: "0.75rem",
-            }}
-          >
+          <div className="admin-form-grid-2" style={{ marginBottom: "0.75rem" }}>
             <div className="form-field" style={{ marginBlockEnd: 0 }}>
               <label htmlFor="org-slug-input" className="form-label">
                 Organization Slug
@@ -618,9 +612,29 @@ export default function OrgGovernanceModal({ open, onClose, onUnauthorized }) {
             </div>
           )}
         </section>
+        </>
+        )}
       </div>
+  );
 
-      <div className="modal-actions">
+  if (inline) {
+    return innerContent;
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-dialog"
+      style={{ maxWidth: "880px", width: "min(96vw, 880px)" }}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      onCancel={(e) => {
+        e.preventDefault();
+        handleClose();
+      }}
+    >
+      {innerContent}
+      <div className="modal-actions modal-sticky-footer">
         <button type="button" className="btn btn--secondary" onClick={handleClose}>
           Close
         </button>

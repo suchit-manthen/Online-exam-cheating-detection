@@ -521,17 +521,19 @@ export default function FaceVerify() {
           <div>
             <h1 className="page-title">Pre-Exam Identity Verification</h1>
             <p className="page-subtitle">
-              Center your face in the camera below to complete multi-frame liveness verification, or switch assessments underneath.
+              {resumableAttempt
+                ? "Your identity is verified for an active session. Resume directly into your assessment below."
+                : "Select your assessment, review proctoring rules, and verify your face before entering lockdown."}
             </p>
           </div>
           {attemptId && (
-            <span className="badge badge--ongoing mono">Session #{attemptId}</span>
+            <span className="meta-tag mono">Session #{attemptId}</span>
           )}
         </div>
 
         <div className="verify-grid">
           {/* LEFT: CAMERA CAPTURE CARD */}
-          <section className="card" style={{ padding: "1.5rem" }} aria-label="Webcam verification">
+          <section className="card" style={{ padding: "1.375rem" }} aria-label="Webcam verification">
             {resumableAttempt && (
               <div
                 className="alert alert--info"
@@ -554,15 +556,15 @@ export default function FaceVerify() {
 
             <div className="camera-stage">
               {initializing ? (
-                <div style={{ color: "#e2e8f0", display: "flex", alignItems: "center", gap: "0.625rem", fontSize: "0.9rem" }}>
+                <div style={{ color: "var(--console-ink)", display: "flex", alignItems: "center", gap: "0.625rem", fontSize: "0.9rem" }}>
                   <span className="spinner" aria-hidden="true" />
                   <span>Loading assessments and checking active sessions...</span>
                 </div>
               ) : cameraError ? (
-                <div style={{ padding: "1.5rem", textAlign: "center", color: "#f8fafc", maxWidth: 340 }} role="alert">
+                <div style={{ padding: "1.5rem", textAlign: "center", color: "var(--bg-surface)", maxWidth: 340 }} role="alert">
                   <AlertTriangleIcon size={28} />
                   <h2 style={{ fontSize: "1rem", margin: "0.75rem 0 0.375rem" }}>Camera Access Required</h2>
-                  <p style={{ fontSize: "0.85rem", color: "#cbd5e1", margin: "0 0 1rem" }}>{cameraError}</p>
+                  <p style={{ fontSize: "0.85rem", color: "var(--border-strong)", margin: "0 0 1rem" }}>{cameraError}</p>
                   <button type="button" className="btn btn--secondary btn--sm" onClick={handleRetryCamera}>
                     <RefreshIcon size={14} />
                     <span>Retry Camera</span>
@@ -582,7 +584,20 @@ export default function FaceVerify() {
                     className="camera-video"
                   />
                   <div className="camera-guide-overlay" aria-hidden="true">
-                    <div className="camera-face-oval" />
+                    <div
+                      className={`camera-reticle ${
+                        captureStep > 0
+                          ? "camera-reticle--capturing"
+                          : cameraReady
+                          ? "camera-reticle--ready"
+                          : ""
+                      }`}
+                    >
+                      <span className="camera-reticle__corner camera-reticle__corner--tl" />
+                      <span className="camera-reticle__corner camera-reticle__corner--tr" />
+                      <span className="camera-reticle__corner camera-reticle__corner--bl" />
+                      <span className="camera-reticle__corner camera-reticle__corner--br" />
+                    </div>
                   </div>
                   <div className="camera-live-pill">
                     <span className={cameraReady ? "live-dot" : "live-dot live-dot--danger"} />
@@ -667,7 +682,7 @@ export default function FaceVerify() {
                     {verifying ? (
                       <>
                         <span className="spinner" aria-hidden="true" />
-                        <span>{captureStatus || "Verifying Identity..."}</span>
+                        <span>Verifying Identity...</span>
                       </>
                     ) : (
                       <>
@@ -680,7 +695,7 @@ export default function FaceVerify() {
                   {!initializing && (hasSelectableExams || attemptId) && (
                     <button
                       type="button"
-                      className="btn btn--secondary btn--sm btn--block"
+                      className="btn btn--secondary btn--block"
                       onClick={handleDemoCameraContinue}
                       disabled={
                         verifying ||
@@ -689,9 +704,11 @@ export default function FaceVerify() {
                         Boolean(selectedExamBlockedReason) ||
                         !biometricConsentAccepted
                       }
-                      style={{ justifyContent: "center" }}
+                      style={{ justifyContent: "center", paddingInline: "1rem" }}
                     >
-                      No webcam? Continue with Demo Camera
+                      {selectedExam?.title
+                        ? `No webcam? Demo Camera (${selectedExam.title})`
+                        : "No webcam? Continue with Demo Camera"}
                     </button>
                   )}
                 </>
@@ -699,27 +716,106 @@ export default function FaceVerify() {
             </div>
           </section>
 
-          {/* RIGHT: EXAM INFO & CHECKLIST */}
+          {/* RIGHT: ASSESSMENT SELECTOR (ABOVE THE FOLD) & PROCTORING RULES */}
           <aside style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-            <section className="card" style={{ padding: "1.25rem" }}>
-              <span className="badge badge--neutral" style={{ marginBottom: "0.75rem" }}>
-                Selected Assessment
-              </span>
-              <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.375rem" }}>
-                {selectedExam?.title || "No assessment selected"}
-              </h2>
-              <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", margin: "0 0 1rem" }}>
-                {selectedExam?.description ||
-                  "Proctored assessment graded on submission."}
-              </p>
+            <section className="card" style={{ padding: "1.25rem" }} aria-label="Available assessments">
+              {initializing ? (
+                <div style={{ display: "grid", gap: "0.625rem" }} aria-busy="true">
+                  <div className="skeleton-block" style={{ height: 18, width: "45%" }} />
+                  <div className="skeleton-block" style={{ height: 74, width: "100%" }} />
+                  <div className="skeleton-block" style={{ height: 74, width: "100%" }} />
+                </div>
+              ) : resumableAttempt ? (
+                <div>
+                  <div style={{ fontSize: "0.75rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--text-muted)", marginBottom: "0.35rem" }}>
+                    Active Assessment
+                  </div>
+                  <h2 style={{ fontSize: "1.0625rem", margin: "0 0 0.375rem" }}>
+                    {selectedExam?.title || "Active Proctored Session"}
+                  </h2>
+                  {selectedExam?.description && (
+                    <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", margin: "0 0 0.75rem" }}>
+                      {selectedExam.description}
+                    </p>
+                  )}
+                  <div style={{ display: "flex", gap: "1rem", fontSize: "0.8125rem", color: "var(--text-secondary)", flexWrap: "wrap" }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <ClockIcon size={15} />
+                      {durationMinutes} minutes
+                    </span>
+                    <span>{selectedExam?.question_count ?? 0} questions</span>
+                  </div>
+                </div>
+              ) : hasSelectableExams ? (
+                <fieldset className="options-fieldset">
+                  <legend className="form-label" style={{ marginBottom: "0.75rem", fontSize: "0.9375rem", color: "var(--text-primary)" }}>
+                    {attemptId ? "Active Assessment" : "Choose Your Assessment"}
+                  </legend>
+                  <div style={{ display: "grid", gap: "0.625rem" }}>
+                    {displayedExams.map((exam) => {
+                      const isSelected = selectedExamId === exam.exam_id;
+                      const inputId = `exam-choice-${exam.exam_id}`;
+                      const mins = exam.duration_seconds ? Math.round(exam.duration_seconds / 60) : 30;
+                      const isBlocked = !attemptId && Boolean(blockedExamIds[exam.exam_id]);
+                      const isArchived = exam.is_active === false;
 
-              <div style={{ display: "flex", gap: "1rem", fontSize: "0.8125rem", color: "var(--text-secondary)", flexWrap: "wrap" }}>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <ClockIcon size={15} />
-                  {durationMinutes} minutes
-                </span>
-                <span>{selectedExam?.question_count ?? 0} questions</span>
-              </div>
+                      return (
+                        <label
+                          key={exam.exam_id}
+                          htmlFor={inputId}
+                          className={`exam-option-card ${isSelected ? "exam-option-card--selected" : ""}`}
+                        >
+                          <input
+                            id={inputId}
+                            type="radio"
+                            name="selected-exam"
+                            value={exam.exam_id}
+                            checked={isSelected}
+                            disabled={verifying || Boolean(attemptId)}
+                            onChange={() => {
+                              setSelectedExamId(exam.exam_id);
+                              setExamMeta(exam);
+                              setError(blockedExamIds[exam.exam_id] || "");
+                            }}
+                            className="visually-hidden"
+                          />
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", width: "100%" }}>
+                            <strong className="exam-option-title">{exam.title}</strong>
+                            <div style={{ display: "flex", gap: "0.375rem", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                              {isArchived && <span className="badge badge--flagged">Archived</span>}
+                              {isBlocked && <span className="badge badge--terminated">Unavailable</span>}
+                              {isSelected && <span className="meta-tag" style={{ color: "var(--primary)" }}>Selected</span>}
+                            </div>
+                          </div>
+                          {exam.description && (
+                            <p className="exam-option-desc">{exam.description}</p>
+                          )}
+                          <div className="exam-option-meta">
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <ClockIcon size={14} />
+                              {mins} minutes
+                            </span>
+                            <span>{exam.question_count ?? 0} questions</span>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              ) : (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
+                  <div>
+                    <strong style={{ color: "var(--text-primary)" }}>No active assessments available</strong>
+                    <p style={{ margin: "0.25rem 0 0", fontSize: "0.85rem", color: "var(--text-muted)" }}>
+                      Contact your administrator to publish an assessment, or refresh to check again.
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn--secondary btn--sm" onClick={() => initializeSession()}>
+                    <RefreshIcon size={14} />
+                    <span>Refresh Exams</span>
+                  </button>
+                </div>
+              )}
             </section>
 
             <section className="card" style={{ padding: "1.25rem" }}>
@@ -730,20 +826,20 @@ export default function FaceVerify() {
                     <CheckCircleIcon size={17} />
                   </span>
                   <span>
-                    Position your face inside the oval guide with balanced front lighting, and blink or move naturally during the 4-frame liveness check.
+                    Center your face inside the corner reticle with balanced front lighting and blink naturally during check-in.
                   </span>
                 </li>
                 <li className="checklist-item">
-                  <span style={{ color: "var(--primary)", flexShrink: 0 }}>
+                  <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>
                     <CheckCircleIcon size={17} />
                   </span>
                   <span>Ensure no other person or mobile phone is visible within the webcam frame.</span>
                 </li>
                 <li className="checklist-item">
-                  <span style={{ color: "var(--primary)", flexShrink: 0 }}>
+                  <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>
                     <CheckCircleIcon size={17} />
                   </span>
-                  <span>Stay in fullscreen mode and avoid switching tabs, opening DevTools, right-clicking, or copying text during the exam.</span>
+                  <span>Stay in fullscreen mode and avoid switching tabs, opening DevTools, right-clicking, or copying text.</span>
                 </li>
               </ul>
 
@@ -752,7 +848,7 @@ export default function FaceVerify() {
                   marginTop: "1rem",
                   borderTop: "1px solid var(--border)",
                   paddingTop: "0.75rem",
-                  fontSize: "0.78rem",
+                  fontSize: "0.8rem",
                   color: "var(--text-secondary)",
                 }}
               >
@@ -782,82 +878,6 @@ export default function FaceVerify() {
             </section>
           </aside>
         </div>
-
-        {/* ACCESSIBLE EXAM SELECTOR (positioned below camera so face verification stays above the fold) */}
-        {!initializing && !resumableAttempt && (
-          <section className="card" style={{ padding: "1.25rem", marginTop: "1.5rem" }} aria-label="Available assessments">
-            {hasSelectableExams ? (
-              <fieldset className="options-fieldset">
-                <legend className="form-label" style={{ marginBottom: "0.75rem", fontSize: "0.9375rem", color: "var(--text-primary)" }}>
-                  {attemptId ? "Active Assessment" : "Choose Your Assessment"}
-                </legend>
-                <div className="exam-selector-grid">
-                  {displayedExams.map((exam) => {
-                    const isSelected = selectedExamId === exam.exam_id;
-                    const inputId = `exam-choice-${exam.exam_id}`;
-                    const mins = exam.duration_seconds ? Math.round(exam.duration_seconds / 60) : 30;
-                    const isBlocked = !attemptId && Boolean(blockedExamIds[exam.exam_id]);
-                    const isArchived = exam.is_active === false;
-
-                    return (
-                      <label
-                        key={exam.exam_id}
-                        htmlFor={inputId}
-                        className={`exam-option-card ${isSelected ? "exam-option-card--selected" : ""}`}
-                      >
-                        <input
-                          id={inputId}
-                          type="radio"
-                          name="selected-exam"
-                          value={exam.exam_id}
-                          checked={isSelected}
-                          disabled={verifying || Boolean(attemptId)}
-                          onChange={() => {
-                            setSelectedExamId(exam.exam_id);
-                            setExamMeta(exam);
-                            setError(blockedExamIds[exam.exam_id] || "");
-                          }}
-                          className="visually-hidden"
-                        />
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", width: "100%" }}>
-                          <strong className="exam-option-title">{exam.title}</strong>
-                          <div style={{ display: "flex", gap: "0.375rem", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                            {isArchived && <span className="badge badge--flagged">Archived</span>}
-                            {isBlocked && <span className="badge badge--terminated">Unavailable</span>}
-                            {isSelected && <span className="badge badge--ongoing">Selected</span>}
-                          </div>
-                        </div>
-                        {exam.description && (
-                          <p className="exam-option-desc">{exam.description}</p>
-                        )}
-                        <div className="exam-option-meta">
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                            <ClockIcon size={14} />
-                            {mins} min
-                          </span>
-                          <span>{exam.question_count ?? 0} questions</span>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
-            ) : (
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
-                <div>
-                  <strong style={{ color: "var(--text-primary)" }}>No active assessments available</strong>
-                  <p style={{ margin: "0.25rem 0 0", fontSize: "0.85rem", color: "var(--text-muted)" }}>
-                    Contact your administrator to publish an assessment, or refresh to check again.
-                  </p>
-                </div>
-                <button type="button" className="btn btn--secondary btn--sm" onClick={() => initializeSession()}>
-                  <RefreshIcon size={14} />
-                  <span>Refresh Exams</span>
-                </button>
-              </div>
-            )}
-          </section>
-        )}
       </main>
     </div>
   );

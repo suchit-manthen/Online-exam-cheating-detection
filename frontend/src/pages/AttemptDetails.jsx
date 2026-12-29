@@ -1,16 +1,35 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import AppHeader from "../components/AppHeader";
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
   CheckCircleIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ClipboardCheckIcon,
   RefreshIcon,
   ShieldCheckIcon,
 } from "../components/Icons";
+import InlineCodeText from "../components/InlineCodeText";
 import StatusBadge from "../components/StatusBadge";
 import { apiRequest } from "../config/api";
+
+const QUESTION_TYPE_LABELS = {
+  mcq_single: "Single Choice",
+  mcq_multi: "Multi-Select",
+  short_answer: "Short Answer",
+  essay: "Essay",
+  coding: "Coding",
+  exercise_upload: "File Exercise",
+};
+
+function getRiskColor(score) {
+  const n = Number(score || 0);
+  if (n >= 30) return "var(--danger)";
+  if (n >= 10) return "var(--warning)";
+  return "var(--text-secondary)";
+}
 
 const REVIEW_DECISIONS = [
   {
@@ -144,15 +163,29 @@ export default function AttemptDetails() {
   const [gradeError, setGradeError] = useState("");
 
   // Evidence Lightbox state
-  const [selectedEvidence, setSelectedEvidence] = useState(null);
+  const [selectedEvidenceIndex, setSelectedEvidenceIndex] = useState(-1);
   const lightboxRef = useRef(null);
   const backdropPressRef = useRef(false);
+
+  // Audit sub-tab ("timeline" | "grading")
+  const [auditTab, setAuditTab] = useState(null);
 
   // Tamper-Evident Integrity Certificate state
   const [certificateData, setCertificateData] = useState(null);
   const [certLoading, setCertLoading] = useState(false);
   const [certError, setCertError] = useState("");
   const [certVerified, setCertVerified] = useState(null);
+
+  const rawEvents = useMemo(
+    () => (Array.isArray(data?.events) ? data.events : []),
+    [data]
+  );
+  const snapshotEvents = useMemo(
+    () => rawEvents.filter((e) => Boolean(e?.evidence_url)),
+    [rawEvents]
+  );
+  const selectedEvidence =
+    selectedEvidenceIndex >= 0 ? snapshotEvents[selectedEvidenceIndex] || null : null;
 
   useEffect(() => {
     const dialog = lightboxRef.current;
@@ -165,6 +198,21 @@ export default function AttemptDetails() {
   }, [selectedEvidence]);
 
   useEffect(() => {
+    if (!selectedEvidence) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "ArrowLeft" && selectedEvidenceIndex > 0) {
+        e.preventDefault();
+        setSelectedEvidenceIndex((i) => Math.max(0, i - 1));
+      } else if (e.key === "ArrowRight" && selectedEvidenceIndex < snapshotEvents.length - 1) {
+        e.preventDefault();
+        setSelectedEvidenceIndex((i) => Math.min(snapshotEvents.length - 1, i + 1));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedEvidence, selectedEvidenceIndex, snapshotEvents.length]);
+
+  useEffect(() => {
     document.title = `Session #${id} Audit | SecureExam`;
   }, [id]);
 
@@ -174,7 +222,8 @@ export default function AttemptDetails() {
     setReviewError("");
     setGradeNotice("");
     setGradeError("");
-    setSelectedEvidence(null);
+    setSelectedEvidenceIndex(-1);
+    setAuditTab(null);
     setCertificateData(null);
     setCertError("");
     setCertVerified(null);
@@ -356,11 +405,15 @@ export default function AttemptDetails() {
           body: { certificate: signed.certificate, signature: signed.signature },
         });
         setCertVerified(Boolean(verifyRes?.valid));
-      } catch {
-        setCertVerified(true);
+      } catch (verifyErr) {
+        if (verifyErr?.status === 401 || verifyErr?.status === 403 || verifyErr?.status === 0) {
+          setCertVerified("unavailable");
+        } else {
+          setCertVerified(false);
+        }
       }
     } catch (err) {
-      setCertError(err.message || "Failed to generate signed integrity certificate.");
+      setCertError(err.message || "Failed to verify signed integrity certificate.");
     } finally {
       setCertLoading(false);
     }
@@ -492,7 +545,7 @@ export default function AttemptDetails() {
               disabled={certLoading}
             >
               <ShieldCheckIcon size={15} />
-              <span>{certLoading ? "Sealing..." : "Verify Integrity Seal"}</span>
+              <span>{certLoading ? "Verifying..." : "Verify Integrity Seal"}</span>
             </button>
             <button
               type="button"
@@ -574,12 +627,20 @@ export default function AttemptDetails() {
                   <strong style={{ fontSize: "0.9rem" }}>Tamper-Evident Integrity Certificate</strong>
                   <span
                     className={`badge ${
-                      certVerified === false ? "badge--terminated" : "badge--completed"
+                      certVerified === false
+                        ? "badge--terminated"
+                        : certVerified === "unavailable"
+                        ? "badge--neutral"
+                        : "badge--completed"
                     }`}
                   >
-                    {certVerified === false ? "Seal Invalid" : "Seal Verified"}
+                    {certVerified === false
+                      ? "Seal Invalid"
+                      : certVerified === "unavailable"
+                      ? "Verification Unavailable"
+                      : "Seal Verified"}
                   </span>
-                  <span className="badge badge--neutral mono">
+                  <span className="meta-tag mono">
                     {certificateData.algorithm || "HMAC-SHA256"}
                   </span>
                 </div>
@@ -605,7 +666,7 @@ export default function AttemptDetails() {
         <section className="kpi-grid" aria-label="Session summary metrics">
           <div className="card kpi-card">
             <p className="kpi-label">Academic Score</p>
-            <p className="kpi-value mono">
+            <p className="kpi-value mono" style={{ fontSize: "1.35rem" }}>
               {submission
                 ? submission.max_points !== undefined &&
                   submission.max_points !== submission.total_questions
@@ -627,14 +688,7 @@ export default function AttemptDetails() {
             <p className="kpi-label">Integrity Risk</p>
             <p
               className="kpi-value mono"
-              style={{
-                color:
-                  attempt.cheating_score >= 30
-                    ? "var(--danger)"
-                    : attempt.cheating_score >= 18
-                    ? "var(--warning)"
-                    : "var(--success)",
-              }}
+              style={{ color: getRiskColor(attempt.cheating_score) }}
             >
               {attempt.cheating_score} pts
             </p>
@@ -705,7 +759,7 @@ export default function AttemptDetails() {
                 <h2 id="proctor-review-heading" style={{ fontSize: "1.0625rem", margin: 0 }}>
                   Proctor Review &amp; Override
                 </h2>
-                <p
+                  <p
                   className="no-print"
                   style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}
                 >
@@ -713,7 +767,6 @@ export default function AttemptDetails() {
                 </p>
               </div>
             </div>
-            <StatusBadge status={attempt.status} />
           </div>
 
           {hasPriorReview && (
@@ -844,429 +897,493 @@ export default function AttemptDetails() {
           </form>
         </section>
 
-        {/* ASSESSMENT ANSWERS & MANUAL GRADING */}
-        {submission && gradeEntries.length > 0 && (
-          <section className="card" style={{ padding: "1.25rem", marginBottom: "1.5rem" }} aria-labelledby="assessment-grading-heading">
-            <div className="review-panel-header" style={{ marginBottom: "1rem" }}>
-              <div>
-                <h2 id="assessment-grading-heading" style={{ fontSize: "1.0625rem", margin: 0 }}>
-                  Assessment Responses &amp; Grading
-                </h2>
-                <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}>
-                  Total: <strong className="mono">{submission.earned_points ?? submission.score} / {submission.max_points ?? submission.total_questions} pts</strong>
-                  {submission.graded_by && (
-                    <span> • Graded by {submission.graded_by}</span>
-                  )}
-                </p>
-              </div>
-              <span
-                className={`badge ${
-                  submission.grading_status === "pending_review"
-                    ? "badge--flagged"
-                    : "badge--completed"
-                }`}
-              >
-                {submission.grading_status === "pending_review" ? "Pending Review" : "Graded"}
-              </span>
-            </div>
+        {/* SUB-TAB SWITCHER (Proctor-first ordering; print stylesheet expands both) */}
+        {(() => {
+          const hasGradingSection = Boolean(submission && gradeEntries.length > 0);
+          const defaultAuditTab =
+            !hasGradingSection || attempt.status === "FLAGGED" || attempt.status === "TERMINATED"
+              ? "timeline"
+              : "grading";
+          const activeAuditTab = auditTab || defaultAuditTab;
 
-            {gradeNotice && (
-              <div className="alert alert--success" role="status" style={{ marginBottom: "0.875rem" }}>
-                <CheckCircleIcon size={18} />
-                <span>{gradeNotice}</span>
-              </div>
-            )}
-
-            {gradeError && (
-              <div className="alert alert--error" role="alert" style={{ marginBottom: "0.875rem" }}>
-                <AlertTriangleIcon size={18} />
-                <span>{gradeError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleSaveManualGrades} style={{ display: "grid", gap: "0.875rem" }}>
-              {gradeEntries.map(([qKey, gMeta]) => {
-                const idx = Number(qKey);
-                const qObj = Number.isInteger(idx) ? questions[idx] : null;
-                const qType = gMeta?.question_type || qObj?.question_type || "mcq_single";
-                const rawAns = studentAnswers[qKey];
-                const isEditable =
-                  gMeta?.status === "pending_manual" ||
-                  gMeta?.status === "manually_graded" ||
-                  ["short_answer", "exercise_upload", "coding"].includes(qType);
-                const draft = gradeDrafts[qKey] || {
-                  earned_points: gMeta?.earned_points ?? 0,
-                  feedback: gMeta?.feedback || "",
-                };
-
-                let renderedAnswer = "Unanswered";
-                if (qType === "mcq_single" && typeof rawAns === "number") {
-                  const optText = qObj?.options?.[rawAns];
-                  renderedAnswer = optText
-                    ? `${String.fromCharCode(65 + rawAns)}. ${optText}`
-                    : `Option ${rawAns}`;
-                } else if (qType === "mcq_multi" && Array.isArray(rawAns) && rawAns.length > 0) {
-                  renderedAnswer = rawAns
-                    .map((i) => {
-                      const optText = qObj?.options?.[i];
-                      return optText
-                        ? `${String.fromCharCode(65 + i)}. ${optText}`
-                        : `Option ${i}`;
-                    })
-                    .join("; ");
-                } else if (qType === "short_answer") {
-                  renderedAnswer =
-                    typeof rawAns === "string" && rawAns.trim()
-                      ? rawAns
-                      : rawAns?.text || "Unanswered";
-                } else if (qType === "exercise_upload") {
-                  if (rawAns && typeof rawAns === "object") {
-                    renderedAnswer = rawAns.notes || (rawAns.file_name ? "File attached" : "Unanswered");
-                  } else if (typeof rawAns === "string" && rawAns.trim()) {
-                    renderedAnswer = rawAns;
-                  }
-                } else if (qType === "coding") {
-                  renderedAnswer =
-                    typeof rawAns === "string"
-                      ? rawAns || "Unanswered"
-                      : rawAns?.code || "Unanswered";
-                }
-
-                const statusBadgeCls =
-                  gMeta?.status === "pending_manual"
-                    ? "badge--flagged"
-                    : gMeta?.status === "manually_graded"
-                    ? "badge--ongoing"
-                    : "badge--completed";
-
-                return (
-                  <div key={qKey} className="question-editor-card">
-                    <div className="question-editor-header">
-                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                        <span className="badge badge--neutral mono">Q{Number.isInteger(idx) ? idx + 1 : qKey}</span>
-                        <span className="badge badge--neutral">{qType}</span>
-                        <span className={`badge ${statusBadgeCls}`}>
-                          {String(gMeta?.status || "auto_graded").replace(/_/g, " ")}
-                        </span>
-                      </div>
-                      <span className="mono" style={{ fontSize: "0.875rem", fontWeight: 700 }}>
-                        {gMeta?.earned_points ?? 0} / {gMeta?.max_points ?? 1} pts
-                      </span>
-                    </div>
-
-                    {qObj?.question && (
-                      <div style={{ fontWeight: 600, fontSize: "0.9375rem" }}>{qObj.question}</div>
-                    )}
-
-                    <div
-                      style={{
-                        padding: "0.625rem 0.75rem",
-                        borderRadius: "var(--radius-md)",
-                        background: "var(--bg-subtle)",
-                        border: "1px solid var(--border)",
-                        fontSize: "0.875rem",
-                        whiteSpace: "pre-wrap",
-                      }}
-                    >
-                      <strong>Student Answer: </strong>
-                      {qType === "coding" ? (
-                        <>
-                          {(rawAns?.language || qObj?.metadata?.language) && (
-                            <span className="badge badge--neutral mono" style={{ marginLeft: "0.4rem" }}>
-                              {rawAns?.language || qObj?.metadata?.language}
-                            </span>
-                          )}
-                          <pre className="code-response-block mono">{renderedAnswer}</pre>
-                        </>
-                      ) : (
-                        <span>{renderedAnswer}</span>
-                      )}
-                      {qType === "exercise_upload" && rawAns?.file_name && (
-                        <div style={{ marginTop: "0.4rem" }}>
-                          <span className="mono" style={{ fontSize: "0.8rem" }}>
-                            Attachment: {rawAns.file_name}
-                          </span>
-                          {typeof rawAns.data_uri === "string" &&
-                            rawAns.data_uri.startsWith("data:") && (
-                              <a
-                                href={rawAns.data_uri}
-                                download={rawAns.file_name}
-                                className="btn btn--secondary btn--sm"
-                                style={{ marginLeft: "0.6rem" }}
-                              >
-                                Download Attachment
-                              </a>
-                            )}
-                        </div>
-                      )}
-                    </div>
-
-                    {qType === "coding" && gMeta?.test_results && (
-                      <div className="code-test-results" style={{ marginTop: "0.25rem" }}>
-                        <div className="code-test-summary" style={{ marginBottom: "0.4rem" }}>
-                          <strong className="mono" style={{ fontSize: "0.8125rem" }}>
-                            Test Results: {gMeta.test_results.passed ?? 0} /{" "}
-                            {gMeta.test_results.total ?? 0} passed
-                          </strong>
-                          {gMeta.test_results.backend && (
-                            <span className="badge badge--neutral mono">
-                              {gMeta.test_results.backend}
-                            </span>
-                          )}
-                        </div>
-                        {Array.isArray(gMeta.test_results.results) &&
-                          gMeta.test_results.results.length > 0 && (
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
-                              {gMeta.test_results.results.map((tcRes, tcIdx) => {
-                                const st = String(
-                                  tcRes.status || (tcRes.passed ? "PASSED" : "FAILED")
-                                ).toUpperCase();
-                                const badgeCls =
-                                  st === "PASSED"
-                                    ? "badge--completed"
-                                    : st === "TIMEOUT"
-                                    ? "badge--flagged"
-                                    : "badge--terminated";
-                                return (
-                                  <span
-                                    key={tcRes.index ?? tcIdx}
-                                    className={`badge ${badgeCls} mono`}
-                                    title={
-                                      tcRes.stderr
-                                        ? tcRes.stderr
-                                        : `Expected: ${tcRes.expected_output ?? ""} | Actual: ${tcRes.stdout ?? ""}`
-                                    }
-                                  >
-                                    Test #{(tcRes.index ?? tcIdx) + 1}: {st}
-                                    {tcRes.is_hidden ? " (Hidden)" : ""}
-                                    {typeof tcRes.runtime_ms === "number"
-                                      ? ` • ${tcRes.runtime_ms}ms`
-                                      : ""}
-                                  </span>
-                                );
-                              })}
-                            </div>
-                          )}
-                      </div>
-                    )}
-
-                    {qObj?.metadata?.rubric && (
-                      <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                        <strong>Rubric: </strong>
-                        {qObj.metadata.rubric}
-                      </div>
-                    )}
-
-                    {isEditable ? (
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "minmax(120px, 160px) 1fr",
-                          gap: "0.75rem",
-                          alignItems: "start",
-                        }}
-                      >
-                        <div className="form-field" style={{ marginBlockEnd: 0 }}>
-                          <label htmlFor={`grade-pts-${qKey}`} className="form-label">
-                            Points (max {gMeta?.max_points ?? 1})
-                          </label>
-                          <input
-                            id={`grade-pts-${qKey}`}
-                            type="number"
-                            step="0.5"
-                            min={0}
-                            max={gMeta?.max_points ?? 1}
-                            className="form-input mono"
-                            aria-label={`Points for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
-                            value={draft.earned_points}
-                            onChange={(e) =>
-                              setGradeDrafts((prev) => ({
-                                ...prev,
-                                [qKey]: { ...draft, earned_points: e.target.value },
-                              }))
-                            }
-                          />
-                        </div>
-                        <div className="form-field" style={{ marginBlockEnd: 0 }}>
-                          <label htmlFor={`grade-fb-${qKey}`} className="form-label">
-                            Grader Feedback
-                          </label>
-                          <input
-                            id={`grade-fb-${qKey}`}
-                            className="form-input"
-                            placeholder="Optional feedback for candidate..."
-                            aria-label={`Feedback for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
-                            value={draft.feedback}
-                            onChange={(e) =>
-                              setGradeDrafts((prev) => ({
-                                ...prev,
-                                [qKey]: { ...draft, feedback: e.target.value },
-                              }))
-                            }
-                          />
-                        </div>
-                      </div>
-                    ) : (
-                      gMeta?.feedback && (
-                        <div style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
-                          <strong>Auto-grader note: </strong>
-                          {gMeta.feedback}
-                        </div>
-                      )
-                    )}
-                  </div>
-                );
-              })}
-
-              {hasManualItems && (
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                  <button type="submit" className="btn btn--primary" disabled={savingGrades}>
-                    {savingGrades ? "Saving Grades..." : "Save Grades"}
+          return (
+            <>
+              {hasGradingSection && (
+                <div className="audit-subtabs no-print" role="tablist" aria-label="Session audit sections">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeAuditTab === "timeline"}
+                    className={`audit-subtab ${activeAuditTab === "timeline" ? "audit-subtab--active" : ""}`}
+                    onClick={() => setAuditTab("timeline")}
+                  >
+                    <span>Integrity Log &amp; Snapshots</span>
+                    <span className="meta-tag mono">{events.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeAuditTab === "grading"}
+                    className={`audit-subtab ${activeAuditTab === "grading" ? "audit-subtab--active" : ""}`}
+                    onClick={() => setAuditTab("grading")}
+                  >
+                    <span>Responses &amp; Grading</span>
+                    <span className="meta-tag mono">{gradeEntries.length}</span>
                   </button>
                 </div>
               )}
-            </form>
-          </section>
-        )}
 
-        {/* CHRONOLOGICAL EVENT TIMELINE */}
-        <section aria-labelledby="timeline-heading">
-          <h2 id="timeline-heading" style={{ fontSize: "1.0625rem", margin: "0 0 0.875rem" }}>
-            Chronological Integrity Log
-          </h2>
+              {/* CHRONOLOGICAL EVENT TIMELINE */}
+              <section
+                aria-labelledby="timeline-heading"
+                className={hasGradingSection && activeAuditTab !== "timeline" ? "audit-panel--hidden" : ""}
+                style={{ marginBottom: "1.5rem" }}
+              >
+                <h2 id="timeline-heading" style={{ fontSize: "1.0625rem", margin: "0 0 0.875rem" }}>
+                  Chronological Integrity Log
+                </h2>
 
-          <div
-            className="table-wrapper"
-            tabIndex={0}
-            role="region"
-            aria-labelledby="timeline-table-caption"
-          >
-            <table className="data-table data-table--responsive">
-              <caption id="timeline-table-caption">
-                Recorded proctoring events for session #{attempt.attempt_id}
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Timestamp</th>
-                  <th scope="col">Event Type</th>
-                  <th scope="col">Evidence</th>
-                  <th scope="col">Weight</th>
-                  <th scope="col" className="cell-right">
-                    Cumulative Risk
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {events.length > 0 ? (
-                  events.map((e, i) => {
-                    runningScore += Number(e.weight || 0);
-                    const scoreColor =
-                      runningScore >= 30
-                        ? "var(--danger)"
-                        : runningScore >= 18
-                        ? "var(--warning)"
-                        : "var(--success)";
-                    const detailsSummary = formatEventDetailsSummary(e.details);
-
-                    return (
-                      <tr key={`${e.time}-${i}`}>
-                        <th scope="row" className="mono">
-                          {formatTimestamp(e.time)}
+                <div
+                  className="table-wrapper"
+                  tabIndex={0}
+                  role="region"
+                  aria-labelledby="timeline-table-caption"
+                >
+                  <table className="data-table data-table--responsive">
+                    <caption id="timeline-table-caption">
+                      Recorded proctoring events for session #{attempt.attempt_id}
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Timestamp</th>
+                        <th scope="col">Event Type</th>
+                        <th scope="col">Evidence</th>
+                        <th scope="col">Weight</th>
+                        <th scope="col" className="cell-right">
+                          Cumulative Risk
                         </th>
-                        <td data-label="Event Type">
-                          <div
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {events.length > 0 ? (
+                        events.map((e, i) => {
+                          runningScore += Number(e.weight || 0);
+                          const scoreColor = getRiskColor(runningScore);
+                          const detailsSummary = formatEventDetailsSummary(e.details);
+                          const snapIdx = e.evidence_url ? snapshotEvents.indexOf(e) : -1;
+
+                          return (
+                            <tr key={`${e.time}-${i}`}>
+                              <th scope="row" className="mono" style={{ whiteSpace: "nowrap" }}>
+                                {formatTimestamp(e.time)}
+                              </th>
+                              <td data-label="Event Type">
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: "0.5rem",
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span className={`badge ${getEventBadgeClass(e.event_type)}`}>
+                                    {String(e.event_type || "").replace(/_/g, " ")}
+                                  </span>
+                                  {detailsSummary && (
+                                    <span
+                                      className="mono"
+                                      style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}
+                                    >
+                                      {detailsSummary}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td data-label="Evidence">
+                                {e.evidence_url ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="evidence-thumb-btn no-print"
+                                      onClick={() => setSelectedEvidenceIndex(snapIdx)}
+                                    >
+                                      <img
+                                        src={e.evidence_url}
+                                        alt=""
+                                        aria-hidden="true"
+                                        className="evidence-thumb-preview"
+                                        loading="lazy"
+                                      />
+                                      <span>View Snapshot</span>
+                                    </button>
+                                    <figure className="evidence-print-figure print-only">
+                                      <img
+                                        src={e.evidence_url}
+                                        alt={`Evidence snapshot for ${e.event_type} at ${formatTimestamp(e.time)}`}
+                                        className="evidence-print-img"
+                                      />
+                                    </figure>
+                                  </>
+                                ) : (
+                                  <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>
+                                    —
+                                  </span>
+                                )}
+                              </td>
+                              <td data-label="Weight">
+                                <span className="meta-tag mono">+{e.weight}</span>
+                              </td>
+                              <td data-label="Cumulative Risk" className="cell-right">
+                                <strong className="mono" style={{ color: scoreColor }}>
+                                  {runningScore} pts
+                                </strong>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      ) : (
+                        <tr>
+                          <td
+                            colSpan={5}
+                            className="cell-empty"
                             style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: "0.5rem",
-                              flexWrap: "wrap",
+                              textAlign: "center",
+                              padding: "2.5rem",
+                              color: "var(--success)",
+                              fontWeight: 600,
                             }}
                           >
-                            <span className={`badge ${getEventBadgeClass(e.event_type)}`}>
-                              {String(e.event_type || "").replace(/_/g, " ")}
-                            </span>
-                            {detailsSummary && (
-                              <span
-                                className="mono"
-                                style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}
-                              >
-                                {detailsSummary}
+                            Clean Session — No integrity events recorded.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* ASSESSMENT ANSWERS & MANUAL GRADING */}
+              {hasGradingSection && (
+                <section
+                  className={`card ${activeAuditTab !== "grading" ? "audit-panel--hidden" : ""}`}
+                  style={{ padding: "1.25rem", marginBottom: "1.5rem" }}
+                  aria-labelledby="assessment-grading-heading"
+                >
+                  <div className="review-panel-header" style={{ marginBottom: "1rem" }}>
+                    <div>
+                      <h2 id="assessment-grading-heading" style={{ fontSize: "1.0625rem", margin: 0 }}>
+                        Assessment Responses &amp; Grading
+                      </h2>
+                      <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}>
+                        Total: <strong className="mono">{submission.earned_points ?? submission.score} / {submission.max_points ?? submission.total_questions} pts</strong>
+                        {submission.graded_by && (
+                          <span> • Graded by {submission.graded_by}</span>
+                        )}
+                      </p>
+                    </div>
+                    <span
+                      className={`badge ${
+                        submission.grading_status === "pending_review"
+                          ? "badge--flagged"
+                          : "badge--completed"
+                      }`}
+                    >
+                      {submission.grading_status === "pending_review" ? "Pending Review" : "Graded"}
+                    </span>
+                  </div>
+
+                  {gradeNotice && (
+                    <div className="alert alert--success" role="status" style={{ marginBottom: "0.875rem" }}>
+                      <CheckCircleIcon size={18} />
+                      <span>{gradeNotice}</span>
+                    </div>
+                  )}
+
+                  {gradeError && (
+                    <div className="alert alert--error" role="alert" style={{ marginBottom: "0.875rem" }}>
+                      <AlertTriangleIcon size={18} />
+                      <span>{gradeError}</span>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleSaveManualGrades} style={{ display: "grid", gap: "0.875rem" }}>
+                    {gradeEntries.map(([qKey, gMeta]) => {
+                      const idx = Number(qKey);
+                      const qObj = Number.isInteger(idx) ? questions[idx] : null;
+                      const qType = gMeta?.question_type || qObj?.question_type || "mcq_single";
+                      const rawAns = studentAnswers[qKey];
+                      const isEditable =
+                        gMeta?.status === "pending_manual" ||
+                        gMeta?.status === "manually_graded" ||
+                        ["short_answer", "exercise_upload", "coding"].includes(qType);
+                      const draft = gradeDrafts[qKey] || {
+                        earned_points: gMeta?.earned_points ?? 0,
+                        feedback: gMeta?.feedback || "",
+                      };
+
+                      let renderedAnswer = "Unanswered";
+                      if (qType === "mcq_single" && typeof rawAns === "number") {
+                        const optText = qObj?.options?.[rawAns];
+                        renderedAnswer = optText
+                          ? `${String.fromCharCode(65 + rawAns)}. ${optText}`
+                          : `Option ${rawAns}`;
+                      } else if (qType === "mcq_multi" && Array.isArray(rawAns) && rawAns.length > 0) {
+                        renderedAnswer = rawAns
+                          .map((i) => {
+                            const optText = qObj?.options?.[i];
+                            return optText
+                              ? `${String.fromCharCode(65 + i)}. ${optText}`
+                              : `Option ${i}`;
+                          })
+                          .join("; ");
+                      } else if (qType === "short_answer") {
+                        renderedAnswer =
+                          typeof rawAns === "string" && rawAns.trim()
+                            ? rawAns
+                            : rawAns?.text || "Unanswered";
+                      } else if (qType === "exercise_upload") {
+                        if (rawAns && typeof rawAns === "object") {
+                          renderedAnswer = rawAns.notes || (rawAns.file_name ? "File attached" : "Unanswered");
+                        } else if (typeof rawAns === "string" && rawAns.trim()) {
+                          renderedAnswer = rawAns;
+                        }
+                      } else if (qType === "coding") {
+                        renderedAnswer =
+                          typeof rawAns === "string"
+                            ? rawAns || "Unanswered"
+                            : rawAns?.code || "Unanswered";
+                      }
+
+                      const statusBadgeCls =
+                        gMeta?.status === "pending_manual"
+                          ? "badge--flagged"
+                          : gMeta?.status === "manually_graded"
+                          ? "badge--ongoing"
+                          : "badge--completed";
+
+                      const hasDownloadableUri =
+                        typeof rawAns?.data_uri === "string" && rawAns.data_uri.startsWith("data:");
+
+                      return (
+                        <div key={qKey} className="question-editor-card">
+                          <div className="question-editor-header">
+                            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                              <span className="meta-tag mono">Q{Number.isInteger(idx) ? idx + 1 : qKey}</span>
+                              <span className="meta-tag">{QUESTION_TYPE_LABELS[qType] || qType}</span>
+                              <span className={`badge ${statusBadgeCls}`}>
+                                {String(gMeta?.status || "auto_graded").replace(/_/g, " ")}
                               </span>
+                            </div>
+                            <span className="mono" style={{ fontSize: "0.875rem", fontWeight: 700 }}>
+                              {gMeta?.earned_points ?? 0} / {gMeta?.max_points ?? 1} pts
+                            </span>
+                          </div>
+
+                          {qObj?.question && (
+                            <div style={{ fontWeight: 600, fontSize: "0.9375rem" }}>
+                              <InlineCodeText text={qObj.question} />
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              padding: "0.625rem 0.75rem",
+                              borderRadius: "var(--radius-md)",
+                              background: "var(--bg-subtle)",
+                              fontSize: "0.875rem",
+                              whiteSpace: "pre-wrap",
+                            }}
+                          >
+                            <strong>Student Answer: </strong>
+                            {qType === "coding" ? (
+                              <>
+                                {(rawAns?.language || qObj?.metadata?.language) && (
+                                  <span className="meta-tag mono" style={{ marginLeft: "0.4rem" }}>
+                                    {rawAns?.language || qObj?.metadata?.language}
+                                  </span>
+                                )}
+                                <pre className="code-response-block mono">{renderedAnswer}</pre>
+                              </>
+                            ) : (
+                              <span>{renderedAnswer}</span>
+                            )}
+                            {qType === "exercise_upload" && rawAns?.file_name && (
+                              <div style={{ marginTop: "0.5rem", display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+                                <span className="mono" style={{ fontSize: "0.8rem" }}>
+                                  Attachment: {rawAns.file_name}
+                                </span>
+                                {hasDownloadableUri ? (
+                                  <a
+                                    href={rawAns.data_uri}
+                                    download={rawAns.file_name}
+                                    className="btn btn--secondary btn--sm"
+                                  >
+                                    Download {rawAns.file_name}
+                                  </a>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn--secondary btn--sm"
+                                    onClick={() => {
+                                      const fallbackText =
+                                        rawAns.notes ||
+                                        `Demo attachment placeholder for ${rawAns.file_name} (Session #${attempt.attempt_id}).`;
+                                      const blob = new Blob([fallbackText], { type: "text/plain;charset=utf-8" });
+                                      const url = URL.createObjectURL(blob);
+                                      const a = document.createElement("a");
+                                      a.href = url;
+                                      a.download = rawAns.file_name;
+                                      a.click();
+                                      URL.revokeObjectURL(url);
+                                    }}
+                                  >
+                                    Download {rawAns.file_name}
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
-                        </td>
-                        <td data-label="Evidence">
-                          {e.evidence_url ? (
-                            <>
-                              <button
-                                type="button"
-                                className="evidence-thumb-btn no-print"
-                                onClick={() => setSelectedEvidence(e)}
-                              >
-                                <img
-                                  src={e.evidence_url}
-                                  alt=""
-                                  aria-hidden="true"
-                                  className="evidence-thumb-preview"
-                                  loading="lazy"
-                                />
-                                <span>View Snapshot</span>
-                              </button>
-                              <figure className="evidence-print-figure print-only">
-                                <img
-                                  src={e.evidence_url}
-                                  alt={`Evidence snapshot for ${e.event_type} at ${formatTimestamp(e.time)}`}
-                                  className="evidence-print-img"
-                                />
-                              </figure>
-                            </>
-                          ) : (
-                            <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>
-                              —
-                            </span>
+
+                          {qType === "coding" && gMeta?.test_results && (
+                            <div className="code-console-panel" style={{ marginTop: "0.25rem" }}>
+                              <div className="code-test-summary" style={{ marginBottom: "0.4rem" }}>
+                                <strong className="mono" style={{ fontSize: "0.8125rem" }}>
+                                  Test Results: {gMeta.test_results.passed ?? 0} /{" "}
+                                  {gMeta.test_results.total ?? 0} passed
+                                </strong>
+                                {gMeta.test_results.backend && (
+                                  <span className="meta-tag mono">
+                                    {gMeta.test_results.backend}
+                                  </span>
+                                )}
+                              </div>
+                              {Array.isArray(gMeta.test_results.results) &&
+                                gMeta.test_results.results.length > 0 && (
+                                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                                    {gMeta.test_results.results.map((tcRes, tcIdx) => {
+                                      const st = String(
+                                        tcRes.status || (tcRes.passed ? "PASSED" : "FAILED")
+                                      ).toUpperCase();
+                                      const badgeCls =
+                                        st === "PASSED"
+                                          ? "badge--completed"
+                                          : st === "TIMEOUT"
+                                          ? "badge--flagged"
+                                          : "badge--terminated";
+                                      return (
+                                        <span
+                                          key={tcRes.index ?? tcIdx}
+                                          className={`badge ${badgeCls} mono`}
+                                          title={
+                                            tcRes.stderr
+                                              ? tcRes.stderr
+                                              : `Expected: ${tcRes.expected_output ?? ""} | Actual: ${tcRes.stdout ?? ""}`
+                                          }
+                                        >
+                                          Test #{(tcRes.index ?? tcIdx) + 1}: {st}
+                                          {tcRes.is_hidden ? " (Hidden)" : ""}
+                                          {typeof tcRes.runtime_ms === "number"
+                                            ? ` • ${tcRes.runtime_ms}ms`
+                                            : ""}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                            </div>
                           )}
-                        </td>
-                        <td data-label="Weight">
-                          <span className="badge badge--neutral mono">+{e.weight}</span>
-                        </td>
-                        <td data-label="Cumulative Risk" className="cell-right">
-                          <strong className="mono" style={{ color: scoreColor }}>
-                            {runningScore} pts
-                          </strong>
-                        </td>
-                      </tr>
-                    );
-                  })
-                ) : (
-                  <tr>
-                    <td
-                      colSpan={5}
-                      className="cell-empty"
-                      style={{
-                        textAlign: "center",
-                        padding: "2.5rem",
-                        color: "var(--success)",
-                        fontWeight: 600,
-                      }}
-                    >
-                      Clean Session — No integrity events recorded.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
+
+                          {qObj?.metadata?.rubric && (
+                            <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                              <strong>Rubric: </strong>
+                              {qObj.metadata.rubric}
+                            </div>
+                          )}
+
+                          {isEditable ? (
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "minmax(120px, 160px) 1fr",
+                                gap: "0.75rem",
+                                alignItems: "start",
+                              }}
+                            >
+                              <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                                <label htmlFor={`grade-pts-${qKey}`} className="form-label">
+                                  Points (max {gMeta?.max_points ?? 1})
+                                </label>
+                                <input
+                                  id={`grade-pts-${qKey}`}
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={gMeta?.max_points ?? 1}
+                                  className="form-input mono"
+                                  aria-label={`Points for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
+                                  value={draft.earned_points}
+                                  onChange={(e) =>
+                                    setGradeDrafts((prev) => ({
+                                      ...prev,
+                                      [qKey]: { ...draft, earned_points: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                                <label htmlFor={`grade-fb-${qKey}`} className="form-label">
+                                  Grader Feedback
+                                </label>
+                                <input
+                                  id={`grade-fb-${qKey}`}
+                                  className="form-input"
+                                  placeholder="Optional feedback for candidate..."
+                                  aria-label={`Feedback for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
+                                  value={draft.feedback}
+                                  onChange={(e) =>
+                                    setGradeDrafts((prev) => ({
+                                      ...prev,
+                                      [qKey]: { ...draft, feedback: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            gMeta?.feedback && (
+                              <div style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
+                                <strong>Auto-grader note: </strong>
+                                {gMeta.feedback}
+                              </div>
+                            )
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {hasManualItems && (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button type="submit" className="btn btn--primary" disabled={savingGrades}>
+                          {savingGrades ? "Saving Grades..." : "Save Grades"}
+                        </button>
+                      </div>
+                    )}
+                  </form>
+                </section>
+              )}
+            </>
+          );
+        })()}
 
         {/* Evidence Snapshot Lightbox */}
         <dialog
           ref={lightboxRef}
           className="modal-dialog evidence-lightbox-dialog"
           aria-labelledby="evidence-lightbox-title"
-          onClose={() => setSelectedEvidence(null)}
+          onClose={() => setSelectedEvidenceIndex(-1)}
           onCancel={(e) => {
             e.preventDefault();
-            setSelectedEvidence(null);
+            setSelectedEvidenceIndex(-1);
           }}
           onPointerDown={(e) => {
             if (lightboxRef.current) {
@@ -1279,7 +1396,7 @@ export default function AttemptDetails() {
               lightboxRef.current &&
               isPointOutsideDialog(e, lightboxRef.current)
             ) {
-              setSelectedEvidence(null);
+              setSelectedEvidenceIndex(-1);
             }
             backdropPressRef.current = false;
           }}
@@ -1287,24 +1404,27 @@ export default function AttemptDetails() {
           {selectedEvidence && (
             <>
               <div className="modal-body">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "0.75rem",
-                    flexWrap: "wrap",
-                    marginBottom: "0.375rem",
-                  }}
-                >
-                  <h1 id="evidence-lightbox-title" className="modal-title" style={{ margin: 0 }}>
-                    {String(selectedEvidence.event_type || "").replace(/_/g, " ")}
-                  </h1>
-                  <span className="badge badge--neutral mono">
-                    +{selectedEvidence.weight} pts
-                  </span>
+                <div className="modal-head-row">
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
+                    <h1 id="evidence-lightbox-title" className="modal-title" style={{ margin: 0 }}>
+                      {String(selectedEvidence.event_type || "").replace(/_/g, " ")}
+                    </h1>
+                    <span className="meta-tag mono">
+                      +{selectedEvidence.weight} pts
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="modal-close-btn"
+                    onClick={() => setSelectedEvidenceIndex(-1)}
+                    aria-label="Close snapshot preview"
+                  >
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                    </svg>
+                  </button>
                 </div>
-                <p className="modal-desc" style={{ marginBottom: "1rem" }}>
+                <p className="modal-desc" style={{ margin: "0.375rem 0 1rem" }}>
                   Captured at {formatTimestamp(selectedEvidence.time)}
                   {selectedEvidence.details?.distance !== undefined
                     ? ` • distance ${Number(selectedEvidence.details.distance).toFixed(4)}${
@@ -1313,6 +1433,9 @@ export default function AttemptDetails() {
                     : ""}
                   {selectedEvidence.details?.confidence !== undefined
                     ? ` • confidence ${(Number(selectedEvidence.details.confidence) * 100).toFixed(1)}%`
+                    : ""}
+                  {snapshotEvents.length > 1
+                    ? ` • Snapshot ${selectedEvidenceIndex + 1} of ${snapshotEvents.length}`
                     : ""}
                 </p>
                 <div className="evidence-lightbox-frame">
@@ -1323,11 +1446,37 @@ export default function AttemptDetails() {
                   />
                 </div>
               </div>
-              <div className="modal-actions">
+              <div className="modal-actions modal-actions--split">
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  {snapshotEvents.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--sm"
+                        disabled={selectedEvidenceIndex <= 0}
+                        onClick={() => setSelectedEvidenceIndex((i) => Math.max(0, i - 1))}
+                      >
+                        <ChevronLeftIcon size={15} />
+                        <span>Prev</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--sm"
+                        disabled={selectedEvidenceIndex >= snapshotEvents.length - 1}
+                        onClick={() =>
+                          setSelectedEvidenceIndex((i) => Math.min(snapshotEvents.length - 1, i + 1))
+                        }
+                      >
+                        <span>Next</span>
+                        <ChevronRightIcon size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() => setSelectedEvidence(null)}
+                  onClick={() => setSelectedEvidenceIndex(-1)}
                   autoFocus
                 >
                   Close

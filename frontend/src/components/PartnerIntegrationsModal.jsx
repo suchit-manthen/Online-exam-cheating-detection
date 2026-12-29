@@ -30,7 +30,7 @@ function buildEmbedSnippet(apiBase) {
 </script>`;
 }
 
-export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized }) {
+export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized, inline = false }) {
   const dialogRef = useRef(null);
   const titleId = useId();
   const descId = useId();
@@ -55,6 +55,7 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
   const [loadingDeliveries, setLoadingDeliveries] = useState(false);
 
   useEffect(() => {
+    if (inline) return;
     const el = dialogRef.current;
     if (!el) return;
     if (open && !el.open) {
@@ -62,7 +63,7 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
     } else if (!open && el.open) {
       el.close?.();
     }
-  }, [open]);
+  }, [open, inline]);
 
   const fetchPartners = useCallback(async () => {
     setLoading(true);
@@ -176,28 +177,9 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
   const embedSnippet = buildEmbedSnippet(API_BASE);
   const selectedPartner = partners.find((p) => p.id === selectedPartnerId) || null;
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="modal-dialog"
-      style={{ maxWidth: "860px", width: "min(96vw, 860px)" }}
-      aria-labelledby={titleId}
-      aria-describedby={descId}
-      onCancel={(e) => {
-        e.preventDefault();
-        handleClose();
-      }}
-    >
-      <div className="modal-body" style={{ maxHeight: "82vh", overflowY: "auto" }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: "0.75rem",
-            marginBottom: "0.75rem",
-          }}
-        >
+  const innerContent = (
+      <div className={inline ? "admin-inline-panel" : "modal-body"} style={inline ? undefined : { maxHeight: "78vh", overflowY: "auto", paddingBottom: "1.75rem" }}>
+        <div className="modal-head-row" style={{ marginBottom: inline ? 0 : "0.75rem" }}>
           <div>
             <h2 id={titleId} className="modal-title" style={{ margin: 0 }}>
               Partner API, Webhooks &amp; Embeddable SDK
@@ -207,15 +189,29 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
               webhooks, and copy the browser proctoring SDK snippet.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={fetchPartners}
-            disabled={loading}
-          >
-            <RefreshIcon size={14} />
-            <span>{loading ? "Loading..." : "Refresh"}</span>
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={fetchPartners}
+              disabled={loading}
+            >
+              <RefreshIcon size={14} />
+              <span>{loading ? "Loading..." : "Refresh"}</span>
+            </button>
+            {!inline && (
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={handleClose}
+                aria-label="Close partner integrations dialog"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
 
         {error && (
@@ -583,8 +579,8 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
               margin: 0,
               padding: "0.75rem",
               borderRadius: "var(--radius-sm)",
-              background: "#0f172a",
-              color: "#e2e8f0",
+              background: "var(--text-primary)",
+              color: "var(--border)",
               fontSize: "0.76rem",
               overflowX: "auto",
               lineHeight: 1.5,
@@ -594,8 +590,26 @@ export default function PartnerIntegrationsModal({ open, onClose, onUnauthorized
           </pre>
         </section>
       </div>
+  );
 
-      <div className="modal-actions">
+  if (inline) {
+    return innerContent;
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-dialog"
+      style={{ maxWidth: "880px", width: "min(96vw, 880px)" }}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      onCancel={(e) => {
+        e.preventDefault();
+        handleClose();
+      }}
+    >
+      {innerContent}
+      <div className="modal-actions modal-sticky-footer">
         <button type="button" className="btn btn--secondary" onClick={handleClose}>
           Close
         </button>

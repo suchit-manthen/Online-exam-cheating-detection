@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { apiRequest } from "../config/api";
 import { setAuth } from "../utils/auth";
@@ -24,9 +24,9 @@ const SCENARIOS = {
     iris: "0.50 (ON-SCREEN)",
     dwell: "0.0s / 3.0s",
     tier: "NONE",
-    verdict: "Normal reading across screen options — gaze suppressed while the candidate interacts with the UI.",
-    status: "Live webcam · EMA baseline locked",
-    flag: "UI_ACTIVE: true",
+    verdict: "Normal reading across screen options — gaze alerts stay suppressed while the candidate uses the exam UI.",
+    status: "Demo feed · Posture baseline locked",
+    flag: "ACTIVE UI: ON",
     activeWindow: null,
   },
   scratch: {
@@ -38,9 +38,9 @@ const SCENARIOS = {
     iris: "OCCLUDED",
     dwell: "2.5s / 4.0s",
     tier: "IGNORED (BRIEF)",
-    verdict: "Hand-over-face lasted 2.5s (< 4.0s NO_FACE dwell). Zero penalty logged; quiet identity re-check queued.",
+    verdict: "Brief face occlusion lasted 2.5s (under the 4.0s dwell threshold). Zero penalty logged; quiet identity re-check queued.",
     status: "Brief occlusion filtered cleanly",
-    flag: "UI_ACTIVE: false",
+    flag: "ACTIVE UI: OFF",
     activeWindow: [1.0, 5.0],
   },
   lookaway: {
@@ -48,13 +48,13 @@ const SCENARIOS = {
     video: "/demo/look-away.mp4",
     tone: "warn",
     badge: "SOFT LOG · +2 PTS",
-    yaw: "+0.22 (LOOKING_LEFT)",
+    yaw: "+0.22 (LEFT)",
     iris: "0.18 (OFF-SCREEN)",
     dwell: "4.1s / 3.0s ✓",
     tier: "SOFT (REVIEW ONLY)",
-    verdict: "Sustained look-away > 3.0s. Snapshot captured for admin review — soft signals never auto-terminate.",
+    verdict: "Sustained look-away past 3.0s. Snapshot captured for human proctor review — soft signals never auto-terminate.",
     status: "Snapshot saved · 1 in 5m window",
-    flag: "UI_ACTIVE: false",
+    flag: "ACTIVE UI: OFF",
     activeWindow: [1.0, 6.4],
   },
   phone: {
@@ -66,8 +66,8 @@ const SCENARIOS = {
     iris: "0.52 (DOWN)",
     dwell: "2/2 FRAMES ✓",
     tier: "HARD VIOLATION",
-    verdict: "YOLO11 detected a cell phone (conf 0.91). Snapshot saved + HMAC-signed webhook dispatched to the partner LMS.",
-    status: "PHONE_DETECTED · Evidence stored",
+    verdict: "YOLO11 detected a cell phone (conf 0.91). Snapshot saved and HMAC-signed webhook dispatched to the partner LMS.",
+    status: "Phone detected · Evidence stored",
     flag: "WEBHOOK: FIRED",
     activeWindow: [1.1, 5.1],
   },
@@ -118,11 +118,13 @@ POST <lineitem>/scores   (OAuth2 client_credentials JWT)
   },
 };
 
+const TAB_KEYS = Object.keys(CODE_TABS);
+
 const LEDGER = [
   { k: "3 CV Models", v: "MediaPipe · YOLO11 · DeepFace" },
   { k: "5 Question Types", v: "MCQ · Multi · Essay · Code · File" },
   { k: "4 Import Formats", v: "CSV · JSON · QTI · Moodle XML" },
-  { k: "145 Tests Green", v: "106 Pytest + 39 Vitest" },
+  { k: "159 Tests Green", v: "112 Pytest + 47 Vitest" },
   { k: "B2B Protocols", v: "JS SDK · HMAC · LTI 1.3 · GDPR" },
 ];
 
@@ -146,9 +148,14 @@ const readStoredTheme = () => {
   }
 };
 
+const hasPhoneDetector = (capabilities) => {
+  const status = capabilities?.phone_detection;
+  return status === "yolo11n" || status === "lazy_ready";
+};
+
 const friendlyError = (err, fallback) => {
   if (err?.status === 0) {
-    return "The demo backend is offline. Start the API server and try again.";
+    return "Could not reach the demo server — the free-tier backend may be waking up or temporarily offline. Wait a few seconds and retry.";
   }
   return err?.message || fallback;
 };
@@ -157,52 +164,96 @@ const friendlyError = (err, fallback) => {
 /* Telemetry stage (real cropped webcam demo videos + synced AI HUD)          */
 /* -------------------------------------------------------------------------- */
 
-function TelemetryStage() {
+function TelemetryStage({ health, healthLabel, onRetryHealth }) {
   const [scenario, setScenario] = useState("reading");
   const [videoTime, setVideoTime] = useState(0);
+  const [hasLoopedBeforeWindow, setHasLoopedBeforeWindow] = useState(false);
+  const [isPaused, setIsPaused] = useState(() => prefersReducedMotion());
   const videoRef = useRef(null);
   const s = SCENARIOS[scenario];
 
   const handleSelectScenario = (key) => {
     setScenario(key);
     setVideoTime(0);
+    setHasLoopedBeforeWindow(false);
   };
 
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
     vid.currentTime = 0;
+    if (isPaused) {
+      vid.pause?.();
+      return;
+    }
     const playPromise = vid.play?.();
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch(() => {
         // Autoplay may be suppressed in headless/test environments
       });
     }
-  }, [scenario]);
+  }, [scenario, isPaused]);
+
+  const togglePlayback = () => {
+    const vid = videoRef.current;
+    setIsPaused((prev) => {
+      const next = !prev;
+      if (vid) {
+        if (next) {
+          vid.pause?.();
+        } else {
+          const p = vid.play?.();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleTimeUpdate = (e) => {
+    const t = e.currentTarget.currentTime || 0;
+    setVideoTime(t);
+    if (s.activeWindow && t > 0.15 && t < s.activeWindow[0]) {
+      setHasLoopedBeforeWindow(true);
+    } else if (s.activeWindow && t >= s.activeWindow[0]) {
+      setHasLoopedBeforeWindow(false);
+    }
+  };
 
   const inActiveWindow = (() => {
     if (!s.activeWindow) return false;
     const [start, end] = s.activeWindow;
+    // Show target overlay when paused or before video progresses, and strictly in window during playback
+    if (videoTime === 0 && !hasLoopedBeforeWindow) return true;
     return videoTime >= start && videoTime <= end;
   })();
+
+  const showingBaseline = Boolean(s.activeWindow) && hasLoopedBeforeWindow && !inActiveWindow;
+  const activeTone = showingBaseline ? "ok" : s.tone;
+  const activeBadge = showingBaseline ? "MONITORING · 0 / 30 PTS" : s.badge;
+  const activeYaw = showingBaseline ? "+0.02 (CENTER)" : s.yaw;
+  const activeIris = showingBaseline ? "0.50 (ON-SCREEN)" : s.iris;
+  const activeDwell = showingBaseline ? "0.0s / 3.0s" : s.dwell;
+  const activeTier = showingBaseline ? "NONE" : s.tier;
+  const activeStatus = showingBaseline ? "Demo feed · Tracking baseline" : s.status;
 
   const reticleTone =
     scenario === "phone" && inActiveWindow
       ? "err"
       : (scenario === "lookaway" || scenario === "scratch") && inActiveWindow
-      ? "warn"
-      : "ok";
+        ? "warn"
+        : "ok";
 
   return (
     <div className="lp-stage" data-scenario={scenario} data-testid="telemetry-stage">
       <div className="lp-stage__bar">
         <div className="lp-stage__title">
           <span className="lp-live-dot" aria-hidden="true" />
-          <span className="lp-stage__name">LIVE PROCTOR TELEMETRY</span>
+          <span className="lp-stage__name">PROCTOR TELEMETRY SIMULATOR</span>
           <span className="lp-stage__session">SESSION #409</span>
         </div>
-        <span className={`lp-chip lp-chip--${s.tone}`} data-testid="stage-badge">
-          {s.badge}
+        <span className={`lp-chip lp-chip--${activeTone}`} data-testid="stage-badge">
+          {activeBadge}
         </span>
       </div>
 
@@ -214,22 +265,32 @@ function TelemetryStage() {
             className="lp-monitor__video"
             src={s.video}
             poster="/demo/poster.jpg"
-            autoPlay
+            autoPlay={!isPaused}
             muted
             loop
             playsInline
-            preload="auto"
+            preload="metadata"
             aria-label={`Demo webcam feed showing ${s.label.toLowerCase()} scenario`}
-            onTimeUpdate={(e) => setVideoTime(e.currentTarget.currentTime || 0)}
+            onTimeUpdate={handleTimeUpdate}
           />
 
           <div className="lp-monitor__vignette" aria-hidden="true" />
-          <div className="lp-monitor__scan" aria-hidden="true" />
+          {!isPaused && <div className="lp-monitor__scan" aria-hidden="true" />}
 
           <span className="lp-monitor__corner lp-monitor__corner--tl">CAM 640×376</span>
-          <span className="lp-monitor__corner lp-monitor__corner--tr">EMA LOCKED</span>
+          <div className="lp-monitor__tr">
+            <span className="lp-monitor__corner lp-monitor__corner--tr">BASELINE LOCKED</span>
+            <button
+              type="button"
+              className="lp-play-btn"
+              onClick={togglePlayback}
+              aria-pressed={isPaused}
+              aria-label={isPaused ? "Play demo video" : "Pause demo video"}
+            >
+              {isPaused ? "Play" : "Pause"}
+            </button>
+          </div>
 
-          {/* Clean architectural face-tracking corner reticle over real candidate face */}
           <div
             className={`lp-face-reticle lp-face-reticle--${reticleTone}`}
             aria-hidden="true"
@@ -270,8 +331,8 @@ function TelemetryStage() {
           )}
 
           <div className="lp-monitor__foot">
-            <span>{s.status}</span>
-            <span className={`lp-tone--${s.tone}`}>{s.flag}</span>
+            <span>{activeStatus}</span>
+            <span className={`lp-tone--${activeTone}`}>{s.flag}</span>
           </div>
         </div>
 
@@ -279,24 +340,24 @@ function TelemetryStage() {
           <dl className="lp-readouts__table">
             <div>
               <dt>HEAD YAW</dt>
-              <dd>{s.yaw}</dd>
+              <dd>{activeYaw}</dd>
             </div>
             <div>
               <dt>IRIS RATIO</dt>
-              <dd>{s.iris}</dd>
+              <dd>{activeIris}</dd>
             </div>
             <div>
               <dt>DWELL TIMER</dt>
-              <dd>{s.dwell}</dd>
+              <dd>{activeDwell}</dd>
             </div>
             <div>
               <dt>VIOLATION TIER</dt>
-              <dd className={`lp-tone--${s.tone}`} data-testid="violation-tier">
-                {s.tier}
+              <dd className={`lp-tone--${activeTone}`} data-testid="violation-tier">
+                {activeTier}
               </dd>
             </div>
           </dl>
-          <p className={`lp-verdict lp-verdict--${s.tone}`} aria-live="polite">
+          <p className={`lp-verdict lp-verdict--${activeTone}`} aria-live="polite">
             {s.verdict}
           </p>
         </div>
@@ -316,61 +377,146 @@ function TelemetryStage() {
           </button>
         ))}
       </div>
+
+      <div className="lp-stage__api">
+        {health === "offline" ? (
+          <button
+            type="button"
+            className="lp-health lp-health--offline lp-health--btn"
+            onClick={onRetryHealth}
+            data-testid="health-pill"
+          >
+            <span className="lp-health__dot" aria-hidden="true" />
+            {healthLabel}
+          </button>
+        ) : (
+          <span className={`lp-health lp-health--${health}`} role="status" data-testid="health-pill">
+            <span className="lp-health__dot" aria-hidden="true" />
+            {healthLabel}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/* Integrations code tabs                                                     */
+/* Integrations code tabs (WAI-ARIA roving tabindex + honest copy feedback)   */
 /* -------------------------------------------------------------------------- */
 
 function IntegrationTabs() {
   const [tab, setTab] = useState("sdk");
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState("idle"); // idle | copied | failed
   const timerRef = useRef(null);
+  const preRef = useRef(null);
+  const tabRefs = useRef({});
 
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard?.writeText(CODE_TABS[tab].code);
-    } catch {
-      // Clipboard can be unavailable (insecure context); still acknowledge
+  const selectTab = (key, moveFocus = false) => {
+    setTab(key);
+    setCopyState("idle");
+    if (moveFocus) {
+      tabRefs.current[key]?.focus();
     }
-    setCopied(true);
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopied(false), 1800);
   };
+
+  const handleTabKeyDown = (e) => {
+    const idx = TAB_KEYS.indexOf(tab);
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % TAB_KEYS.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + TAB_KEYS.length) % TAB_KEYS.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = TAB_KEYS.length - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    selectTab(TAB_KEYS[nextIdx], true);
+  };
+
+  const copy = async () => {
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(CODE_TABS[tab].code);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (!ok && preRef.current && typeof window !== "undefined" && window.getSelection) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(preRef.current);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      } catch {
+        // Selection fallback is best-effort
+      }
+    }
+
+    setCopyState(ok ? "copied" : "failed");
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopyState("idle"), 2600);
+  };
+
+  const copyLabel =
+    copyState === "copied"
+      ? "Copied ✓"
+      : copyState === "failed"
+        ? "Copy failed — select manually"
+        : "Copy";
 
   return (
     <div className="lp-code">
       <div className="lp-code__head">
-        <div className="lp-tabs" role="tablist" aria-label="Integration examples">
+        <div
+          className="lp-tabs"
+          role="tablist"
+          aria-label="Integration examples"
+          onKeyDown={handleTabKeyDown}
+        >
           {Object.entries(CODE_TABS).map(([key, t]) => (
             <button
               key={key}
+              ref={(el) => {
+                tabRefs.current[key] = el;
+              }}
               type="button"
               role="tab"
               id={`lp-tab-${key}`}
+              tabIndex={tab === key ? 0 : -1}
               aria-selected={tab === key}
               aria-controls="lp-code-panel"
               className="lp-tab"
-              onClick={() => {
-                setTab(key);
-                setCopied(false);
-              }}
+              onClick={() => selectTab(key)}
             >
               {t.label}
             </button>
           ))}
         </div>
         <button type="button" className="lp-copy" onClick={copy}>
-          {copied ? "Copied ✓" : "Copy"}
+          {copyLabel}
         </button>
+        <span className="visually-hidden" aria-live="polite">
+          {copyState === "copied"
+            ? "Code snippet copied to clipboard."
+            : copyState === "failed"
+              ? "Automatic copy failed; code text has been selected for manual copy."
+              : ""}
+        </span>
       </div>
       <div className="lp-code__window">
         <div className="lp-code__file">{CODE_TABS[tab].file}</div>
         <pre
+          ref={preRef}
           id="lp-code-panel"
           role="tabpanel"
           aria-labelledby={`lp-tab-${tab}`}
@@ -385,7 +531,7 @@ function IntegrationTabs() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Page                                                                       */
+/* Brand & Theme Toggle                                                       */
 /* -------------------------------------------------------------------------- */
 
 function Emblem() {
@@ -398,23 +544,28 @@ function Emblem() {
   );
 }
 
-function ThemeToggle({ theme, onChange }) {
+function ThemeToggle({ theme, onToggle }) {
+  const isDark = theme === "dark";
   return (
-    <div className="lp-theme" role="group" aria-label="Color theme">
-      <button type="button" className="lp-theme__btn" aria-pressed={theme === "light"} onClick={() => onChange("light")}>
+    <button
+      type="button"
+      className="lp-theme-btn"
+      onClick={onToggle}
+      aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+      aria-pressed={isDark}
+    >
+      {isDark ? (
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="8" cy="8" r="3" />
           <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" />
         </svg>
-        Light
-      </button>
-      <button type="button" className="lp-theme__btn" aria-pressed={theme === "dark"} onClick={() => onChange("dark")}>
+      ) : (
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1Z" />
         </svg>
-        Dark
-      </button>
-    </div>
+      )}
+      <span>{isDark ? "Light" : "Dark"}</span>
+    </button>
   );
 }
 
@@ -422,19 +573,28 @@ export default function Landing() {
   const navigate = useNavigate();
   const [theme, setTheme] = useState(readStoredTheme);
   const [health, setHealth] = useState("checking");
+  const [capabilities, setCapabilities] = useState(null);
   const [pending, setPending] = useState(null);
+  const [slowWarmup, setSlowWarmup] = useState(false);
   const [error, setError] = useState("");
+  const [lastAction, setLastAction] = useState(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const changeTheme = (next) => {
-    setTheme(next);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      // Ignore storage errors (private mode)
-    }
+  const launchAbortRef = useRef(null);
+  const warmupTimerRef = useRef(null);
+
+  const toggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors (private mode)
+      }
+      return next;
+    });
   };
 
-  // Keep the page chrome (overscroll area) in sync with the active theme.
   useEffect(() => {
     const body = document.body;
     const prev = body.style.backgroundColor;
@@ -444,47 +604,104 @@ export default function Landing() {
     };
   }, [theme]);
 
+  const checkHealth = useCallback((signal) => {
+    setHealth("checking");
+    apiRequest("/health", { auth: false, signal })
+      .then((res) => {
+        setCapabilities(res?.capabilities || null);
+        setHealth("online");
+      })
+      .catch((err) => {
+        if (err?.name !== "AbortError") {
+          setCapabilities(null);
+          setHealth("offline");
+        }
+      });
+  }, []);
+
   useEffect(() => {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    apiRequest("/health", { auth: false, signal: controller?.signal })
-      .then(() => setHealth("online"))
-      .catch((err) => {
-        if (err?.name !== "AbortError") setHealth("offline");
-      });
-    return () => controller?.abort();
-  }, []);
+    checkHealth(controller?.signal);
+    return () => {
+      controller?.abort();
+      clearTimeout(warmupTimerRef.current);
+      launchAbortRef.current?.abort();
+    };
+  }, [checkHealth]);
+
+  const cancelPending = () => {
+    launchAbortRef.current?.abort();
+    launchAbortRef.current = null;
+    clearTimeout(warmupTimerRef.current);
+    setPending(null);
+    setSlowWarmup(false);
+  };
+
+  const startPending = (kind, retryFn) => {
+    setError("");
+    setPending(kind);
+    setSlowWarmup(false);
+    setLastAction(() => retryFn);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    launchAbortRef.current = controller;
+    clearTimeout(warmupTimerRef.current);
+    warmupTimerRef.current = setTimeout(() => setSlowWarmup(true), 3500);
+    return controller;
+  };
+
+  const finishPending = () => {
+    clearTimeout(warmupTimerRef.current);
+    launchAbortRef.current = null;
+    setSlowWarmup(false);
+  };
 
   const launchDemo = async (role) => {
     if (pending) return;
-    setError("");
-    setPending(role);
+    setMobileMenuOpen(false);
+    const controller = startPending(role, () => launchDemo(role));
     try {
-      const res = await apiRequest("/auth/demo-login", { method: "POST", body: { role }, auth: false });
+      const res = await apiRequest("/auth/demo-login", {
+        method: "POST",
+        body: { role },
+        auth: false,
+        signal: controller?.signal,
+      });
       const token = res?.token || res?.access_token;
       if (!token || !res?.user) throw new Error("Demo login returned an unexpected response.");
+      finishPending();
       setAuth(token, res.user);
       navigate(role === "admin" ? "/admin" : "/face-verify");
     } catch (err) {
-      setError(friendlyError(err, "Unable to start the demo session."));
+      finishPending();
       setPending(null);
+      if (err?.name !== "AbortError") {
+        setError(friendlyError(err, "Unable to start the demo session."));
+      }
     }
   };
 
   const openReport = async () => {
     if (pending) return;
-    setError("");
-    setPending("report");
+    const controller = startPending("report", () => openReport());
     try {
-      const res = await apiRequest("/public/demo-report-token", { auth: false });
+      const res = await apiRequest("/public/demo-report-token", {
+        auth: false,
+        signal: controller?.signal,
+      });
       if (!res?.token) throw new Error("No sample report is available yet.");
+      finishPending();
       navigate(`/report/${res.token}`);
     } catch (err) {
-      setError(friendlyError(err, "Unable to open the sample report."));
+      finishPending();
       setPending(null);
+      if (err?.name !== "AbortError") {
+        setError(friendlyError(err, "Unable to open the sample report."));
+      }
     }
   };
 
   const scrollTo = (e, id) => {
+    setMobileMenuOpen(false);
     const el = document.getElementById(id);
     if (!el) return;
     e.preventDefault();
@@ -496,9 +713,11 @@ export default function Landing() {
 
   const healthLabel =
     health === "online"
-      ? "API Online · MediaPipe + YOLO11"
+      ? hasPhoneDetector(capabilities)
+        ? "API Online · MediaPipe + YOLO11"
+        : "API Online · MediaPipe + Liveness"
       : health === "offline"
-        ? "Demo Preview Ready"
+        ? "API Waking / Offline · Retry"
         : "Checking API…";
 
   return (
@@ -527,12 +746,8 @@ export default function Landing() {
           </nav>
 
           <div className="lp-nav__actions">
-            <span className={`lp-health lp-health--${health}`} role="status" data-testid="health-pill">
-              <span className="lp-health__dot" aria-hidden="true" />
-              {healthLabel}
-            </span>
-            <ThemeToggle theme={theme} onChange={changeTheme} />
-            <Link className="lp-btn lp-btn--ghost lp-btn--sm" to="/login">
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+            <Link className="lp-btn lp-btn--ghost lp-btn--sm lp-nav__signin" to="/login">
               Sign In
             </Link>
             <button
@@ -540,11 +755,36 @@ export default function Landing() {
               className="lp-btn lp-btn--primary lp-btn--sm"
               onClick={() => launchDemo("student")}
               disabled={Boolean(pending)}
+              aria-busy={pending === "student"}
             >
-              Launch Demo →
+              {pending === "student" ? "Starting…" : "Launch Demo →"}
+            </button>
+            <button
+              type="button"
+              className="lp-btn lp-btn--ghost lp-btn--sm lp-menu-toggle"
+              aria-expanded={mobileMenuOpen}
+              aria-controls="lp-mobile-menu"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? "Close" : "Menu"}
             </button>
           </div>
         </div>
+
+        {mobileMenuOpen && (
+          <nav id="lp-mobile-menu" className="lp-mobile-menu" aria-label="Mobile navigation">
+            <div className="lp-container lp-mobile-menu__inner">
+              {NAV_LINKS.map((l) => (
+                <a key={l.id} href={`#${l.id}`} onClick={(e) => scrollTo(e, l.id)}>
+                  {l.label}
+                </a>
+              ))}
+              <Link to="/login" onClick={() => setMobileMenuOpen(false)}>
+                Sign In
+              </Link>
+            </div>
+          </nav>
+        )}
       </header>
 
       <main>
@@ -555,15 +795,14 @@ export default function Landing() {
               <div className="lp-eyebrow">
                 <span>OPEN-SOURCE PLATFORM</span>
                 <span className="lp-eyebrow__sep" aria-hidden="true" />
-                <span className="lp-eyebrow__accent">145 AUTOMATED TESTS</span>
+                <span className="lp-eyebrow__accent">159 AUTOMATED TESTS</span>
               </div>
               <h1 className="lp-hero__title">
                 Exam proctoring that catches cheating — <span>without punishing normal students.</span>
               </h1>
               <p className="lp-hero__sub">
-                Real-time computer vision (<code>MediaPipe · YOLO11 · DeepFace</code>) with dwell timers and an
-                adaptive baseline, sandboxed Python/JS coding exams, bulk QTI/CSV import, and plug-in SDK + LTI 1.3
-                integration. Try both roles live — no account setup required.
+                Fair computer-vision monitoring with adaptive posture baselines and sustained-duration filters, paired
+                with sandboxed coding exams and LTI 1.3 integration. Try both roles live — no account required.
               </p>
 
               <div className="lp-hero__ctas">
@@ -595,26 +834,21 @@ export default function Landing() {
                   disabled={Boolean(pending)}
                   aria-busy={pending === "report"}
                 >
-                  Inspect Sample Signed Audit Report ↗
+                  {pending === "report" ? "Opening report…" : "Inspect Sample Signed Audit Report ↗"}
                 </button>
                 <span aria-hidden="true">·</span>
                 <span>
                   No webcam at work? <strong>Demo Camera Mode</strong> included.
                 </span>
               </div>
-
-              {error && (
-                <div className="lp-alert" role="alert">
-                  <span className="lp-alert__icon" aria-hidden="true">
-                    !
-                  </span>
-                  <span>{error}</span>
-                </div>
-              )}
             </div>
 
             <div className="lp-hero__stage">
-              <TelemetryStage />
+              <TelemetryStage
+                health={health}
+                healthLabel={healthLabel}
+                onRetryHealth={() => checkHealth()}
+              />
             </div>
           </div>
         </section>
@@ -635,7 +869,6 @@ export default function Landing() {
         <section id="capabilities" className="lp-section">
           <div className="lp-container">
             <div className="lp-section__head">
-              <div className="lp-kicker">Engineered for real-world exams</div>
               <h2 className="lp-h2">Built for the hardest proctoring &amp; assessment edge cases.</h2>
             </div>
 
@@ -643,24 +876,24 @@ export default function Landing() {
               <article className="lp-card lp-card--wide">
                 <div className="lp-card__head">
                   <h3 className="lp-h3">False-Positive Defense Engine</h3>
-                  <span className="lp-chip lp-chip--ok">Soft vs Hard Split</span>
+                  <span className="lp-chip lp-chip--neutral">Soft vs Hard Split</span>
                 </div>
                 <p className="lp-card__body">
-                  Posture drift adapts via a clamped EMA baseline, brief head scratches are filtered by wall-clock dwell
-                  timers, and soft gaze/head events can only <strong>flag for human review</strong> — never
-                  auto-terminate.
+                  Natural posture drift adapts via a clamped posture baseline, brief head scratches are filtered by
+                  sustained-duration dwell timers, and soft gaze or head signals only <strong>flag for human review</strong> —
+                  never auto-terminate.
                 </p>
-                <div className="lp-artifact lp-rules">
+                <div className="lp-artifact lp-artifact--flat lp-rules">
                   <div className="lp-rules__row">
-                    <span>Soft signals · LOOKING_*, GAZE_*, NO_FACE</span>
+                    <span>Soft signals · Looking away, off-screen gaze, brief face occlusion</span>
                     <span className="lp-chip lp-chip--warn">Snapshot + Flag Only</span>
                   </div>
                   <div className="lp-rules__row">
-                    <span>Hard breaches · PHONE, 2+ FACES, FACE_MISMATCH</span>
+                    <span>Hard breaches · Phone detected, multiple faces, identity mismatch</span>
                     <span className="lp-chip lp-chip--err">Auto-Terminate + Webhook</span>
                   </div>
                   <div className="lp-rules__row">
-                    <span>Rolling 5m soft window · 3m clean decay</span>
+                    <span>Rolling 5-minute soft window · 3-minute clean decay</span>
                     <span className="lp-chip lp-chip--ok">Isolated Fidgets Ignored</span>
                   </div>
                   <div className="lp-ema" aria-hidden="true">
@@ -671,7 +904,7 @@ export default function Landing() {
                     </svg>
                     <div className="lp-ema__legend">
                       <span><i className="lp-ema__sw lp-ema__sw--raw" />raw yaw</span>
-                      <span><i className="lp-ema__sw lp-ema__sw--base" />EMA baseline</span>
+                      <span><i className="lp-ema__sw lp-ema__sw--base" />adaptive baseline</span>
                       <span><i className="lp-ema__sw lp-ema__sw--thresh" />dwell threshold</span>
                     </div>
                   </div>
@@ -681,16 +914,16 @@ export default function Landing() {
               <article className="lp-card lp-card--narrow">
                 <div className="lp-card__head">
                   <h3 className="lp-h3">Sandboxed Code Auto-Grader</h3>
-                  <span className="lp-mono-muted">Judge0 · Piston · python -I</span>
+                  <span className="lp-mono-muted">Python &amp; JavaScript</span>
                 </div>
                 <p className="lp-card__body">
-                  Candidates run Python &amp; JavaScript against sample cases live; submissions grade proportionally
-                  against hidden tests with scrubbed env secrets.
+                  Candidates run code against sample test cases live; submissions grade proportionally against hidden
+                  tests inside an isolated runner with scrubbed secrets.
                 </p>
                 <div className="lp-artifact lp-artifact--dark lp-editor">
                   <div className="lp-editor__tabs">
                     <span className="lp-editor__file">solution.py</span>
-                    <span>timeout 3.0s · env scrubbed</span>
+                    <span>Judge0 · Piston · timeout 3.0s</span>
                   </div>
                   <pre className="lp-editor__code">
                     <code>
@@ -714,10 +947,10 @@ export default function Landing() {
                   <span className="lp-chip lp-chip--accent">HMAC-SHA256</span>
                 </div>
                 <p className="lp-card__body">
-                  Every violation captures a timestamped snapshot, honours S3/R2 GDPR retention purges, and exports a
+                  Every violation captures a timestamped snapshot, honors S3/R2 GDPR retention purges, and exports a
                   cryptographically verifiable JSON seal.
                 </p>
-                <dl className="lp-artifact lp-seal">
+                <dl className="lp-artifact lp-artifact--flat lp-seal">
                   <div>
                     <dt>SEAL</dt>
                     <dd>sha256:9f4a8e2c…71b3</dd>
@@ -739,8 +972,8 @@ export default function Landing() {
                   <span className="lp-mono-muted">SDK · signed webhooks · LTI Advantage</span>
                 </div>
                 <p className="lp-card__body">
-                  Embed proctoring into an existing LMS or exam product: one script tag, HMAC-signed event webhooks, and
-                  LTI 1.3 launches with automatic grade passback.
+                  Embed proctoring into an existing LMS or exam product with one script tag, HMAC-signed event webhooks,
+                  and LTI 1.3 launches with automatic grade passback.
                 </p>
                 <IntegrationTabs />
               </article>
@@ -752,47 +985,30 @@ export default function Landing() {
         <section id="architecture" className="lp-section lp-section--surface">
           <div className="lp-container">
             <div className="lp-section__head lp-section__head--split">
-              <div>
-                <div className="lp-kicker">System architecture</div>
-                <h2 className="lp-h2">Hybrid edge-to-cloud pipeline with fork-safe persistence.</h2>
-              </div>
+              <h2 className="lp-h2">Hybrid edge-to-cloud pipeline with fork-safe persistence.</h2>
               <span className="lp-mono-muted">Zero-dependency fallback locally · Redis + S3 at scale</span>
             </div>
 
-            <div className="lp-pipeline">
-              <svg viewBox="0 0 920 130" className="lp-pipeline__svg" role="img" aria-label="SecureExam system architecture pipeline">
-                {[
-                  [178, 232],
-                  [408, 462],
-                  [652, 706],
-                ].map(([x1, x2]) => (
-                  <g key={x1}>
-                    <line className="lp-flow__track" x1={x1} y1="65" x2={x2} y2="65" />
-                    <line className="lp-flow" x1={x1} y1="65" x2={x2} y2="65" />
-                    <path className="lp-flow__head" d={`M${x2 - 6} 60 L${x2} 65 L${x2 - 6} 70`} />
-                  </g>
-                ))}
-                {PIPELINE.map((p, i) => {
-                  const xs = [8, 232, 462, 706];
-                  const ws = [170, 176, 190, 206];
-                  const x = xs[i];
-                  return (
-                    <g key={p.n}>
-                      <rect className="lp-node" x={x} y="22" width={ws[i]} height="86" rx="10" />
-                      <text className="lp-node__tag" x={x + 14} y="47">
-                        {p.n} · {p.tag}
-                      </text>
-                      <text className="lp-node__title" x={x + 14} y="70">
-                        {p.title}
-                      </text>
-                      <text className="lp-node__sub" x={x + 14} y="90">
-                        {p.sub}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
+            <ol className="lp-pipeline-list" aria-label="SecureExam system architecture pipeline">
+              {PIPELINE.map((p, i) => (
+                <li key={p.n} className="lp-pipeline-step">
+                  <div className="lp-pipeline-card">
+                    <span className="lp-pipeline-card__tag">
+                      {p.n} · {p.tag}
+                    </span>
+                    <strong className="lp-pipeline-card__title">{p.title}</strong>
+                    <span className="lp-pipeline-card__sub">{p.sub}</span>
+                  </div>
+                  {i < PIPELINE.length - 1 && (
+                    <span className="lp-pipeline-arrow" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <path d="M5 12h14m0 0-5-5m5 5-5 5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
           </div>
         </section>
 
@@ -800,7 +1016,6 @@ export default function Landing() {
         <section className="lp-section" aria-label="Guided tours">
           <div className="lp-container">
             <div className="lp-section__head">
-              <div className="lp-kicker">Guided tours</div>
               <h2 className="lp-h2">Two-minute walkthroughs, one click each.</h2>
             </div>
             <div className="lp-tours">
@@ -820,13 +1035,14 @@ export default function Landing() {
                   className="lp-btn lp-btn--primary lp-btn--block"
                   onClick={() => launchDemo("student")}
                   disabled={Boolean(pending)}
+                  aria-busy={pending === "student"}
                 >
-                  Start Student Demo →
+                  {pending === "student" ? "Starting student demo…" : "Start Student Demo →"}
                 </button>
               </article>
               <article className="lp-card lp-tour">
                 <div>
-                  <span className="lp-chip lp-chip--ok">PROCTOR &amp; ADMIN TOUR · ~2 MIN</span>
+                  <span className="lp-chip lp-chip--neutral">PROCTOR &amp; ADMIN TOUR · ~2 MIN</span>
                   <h3 className="lp-h3 lp-tour__title">Inspect the admin console</h3>
                   <ol className="lp-steps">
                     <li>Review pre-seeded flagged sessions &amp; snapshots</li>
@@ -840,8 +1056,9 @@ export default function Landing() {
                   className="lp-btn lp-btn--ghost lp-btn--block"
                   onClick={() => launchDemo("admin")}
                   disabled={Boolean(pending)}
+                  aria-busy={pending === "admin"}
                 >
-                  Open Admin Console Demo →
+                  {pending === "admin" ? "Opening admin console…" : "Open Admin Console Demo →"}
                 </button>
               </article>
             </div>
@@ -849,17 +1066,61 @@ export default function Landing() {
         </section>
       </main>
 
+      {/* IN-VIEWPORT WARM-UP / ERROR FEEDBACK BAR */}
+      {slowWarmup && pending && (
+        <div className="lp-toast lp-toast--info" role="status" aria-live="polite">
+          <span>
+            Waking up the free-tier demo server (~20–30s on first visit) — meanwhile, try the 4 telemetry scenarios.
+          </span>
+          <button type="button" className="lp-toast__btn" onClick={cancelPending}>
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="lp-toast lp-toast--err" role="alert">
+          <span className="lp-alert__icon" aria-hidden="true">
+            !
+          </span>
+          <span>{error}</span>
+          <div className="lp-toast__actions">
+            {lastAction && (
+              <button
+                type="button"
+                className="lp-toast__btn"
+                onClick={() => lastAction()}
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              className="lp-toast__btn lp-toast__btn--ghost"
+              onClick={() => setError("")}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       <footer className="lp-footer">
         <div className="lp-container lp-footer__inner">
           <div>
             <strong>SecureExam</strong> · Flask · PostgreSQL 16 · Redis · React 19 · MediaPipe · YOLO11 · DeepFace
           </div>
-          <a className="lp-footer__gh" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.81.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-            </svg>
-            github.com/suchit-manthen/Online-exam-cheating-detection
-          </a>
+          <div className="lp-footer__links">
+            <Link className="lp-footer__link" to="/login">
+              Sign In
+            </Link>
+            <a className="lp-footer__gh" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.81.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+              </svg>
+              github.com/suchit-manthen/Online-exam-cheating-detection
+            </a>
+          </div>
         </div>
       </footer>
     </div>

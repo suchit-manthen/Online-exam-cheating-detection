@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { AlertTriangleIcon, ShieldCheckIcon } from "../components/Icons";
+import BrandLogo from "../components/BrandLogo";
+import { AlertTriangleIcon } from "../components/Icons";
 import { parseJwtPayload, setAuth } from "../utils/auth";
 
 function resolveLtiLaunchFromHash() {
@@ -88,24 +89,28 @@ export default function LtiCallback() {
 
   return (
     <div className="auth-page">
-      <main className="card" style={{ maxWidth: "460px", width: "100%", padding: "2rem", margin: "2rem auto" }}>
-        <div className="brand-link" style={{ pointerEvents: "none", marginBottom: "1rem" }}>
-          <span className="brand-mark">
-            <ShieldCheckIcon size={18} />
-          </span>
-          <span>SecureExam</span>
+      <main className="card auth-single-card">
+        <div style={{ marginBottom: "1.25rem" }}>
+          <BrandLogo to="/" />
         </div>
 
         {launchState.error ? (
           <div>
-            <h1 style={{ fontSize: "1.25rem", margin: "0 0 0.75rem" }}>LMS Launch Failed</h1>
+            <h1 className="page-title" style={{ fontSize: "1.35rem", margin: "0 0 0.75rem" }}>
+              LMS Launch Failed
+            </h1>
             <div className="alert alert--error" role="alert" style={{ marginBottom: "1.25rem" }}>
               <AlertTriangleIcon size={17} />
               <span>{launchState.error}</span>
             </div>
-            <Link to="/" className="btn btn--primary btn--block" style={{ textAlign: "center" }}>
-              Return to Sign In
-            </Link>
+            <div style={{ display: "grid", gap: "0.625rem" }}>
+              <Link to="/login" className="btn btn--primary btn--block">
+                Go to Sign In
+              </Link>
+              <Link to="/" className="btn btn--secondary btn--block">
+                Return to SecureExam Home
+              </Link>
+            </div>
           </div>
         ) : (
           <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }} role="status">

@@ -247,9 +247,9 @@ export default function Webcam({
 
       <div className="proctor-cam-viewport">
         {cameraError ? (
-          <div style={{ padding: "1rem", textAlign: "center", color: "#f8fafc", fontSize: "0.8125rem" }} role="alert">
+          <div style={{ padding: "1rem", textAlign: "center", color: "var(--bg-surface)", fontSize: "0.8125rem" }} role="alert">
             <AlertTriangleIcon size={22} />
-            <p style={{ margin: "0.5rem 0 0.75rem", color: "#cbd5e1" }}>{cameraError}</p>
+            <p style={{ margin: "0.5rem 0 0.75rem", color: "var(--border-strong)" }}>{cameraError}</p>
             <button
               type="button"
               className="btn btn--secondary btn--sm"

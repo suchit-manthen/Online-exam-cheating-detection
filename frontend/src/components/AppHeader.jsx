@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import * as auth from "../utils/auth";
-import { LogOutIcon, ShieldCheckIcon } from "./Icons";
+import BrandLogo from "./BrandLogo";
+import { LogOutIcon } from "./Icons";
 
-export default function AppHeader({ sectionLabel = "Proctoring", brandTo = "/admin" }) {
+export default function AppHeader({ sectionLabel = "Proctoring", brandTo = "/admin", leftSlot = null }) {
   const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
   const user = auth.getUser();
@@ -24,26 +25,23 @@ export default function AppHeader({ sectionLabel = "Proctoring", brandTo = "/adm
 
   return (
     <header className="app-header">
-      <Link to={brandTo} className="brand-link">
-        <span className="brand-mark">
-          <ShieldCheckIcon size={18} />
-        </span>
-        <span>SecureExam</span>
-        {sectionLabel && <span className="brand-tag">{sectionLabel}</span>}
-      </Link>
+      <div className="app-header__left">
+        {leftSlot}
+        <BrandLogo to={brandTo} sectionLabel={sectionLabel} />
+      </div>
 
       <div className="header-actions">
         {email && (
-          <div className="user-pill" title={email}>
+          <div className="user-pill" title={email} aria-label={`Signed in as ${email}`}>
             <span className="user-avatar" aria-hidden="true">
               {initials}
             </span>
-            <span>{email}</span>
+            <span className="user-pill__email">{email}</span>
           </div>
         )}
         <button
           type="button"
-          className="btn btn--secondary btn--sm"
+          className="btn btn--secondary btn--sm header-signout-btn"
           onClick={handleLogout}
           disabled={signingOut}
         >

@@ -83,16 +83,21 @@ function formatDateTime(iso) {
 
 function RiskMeter({ score = 0 }) {
   const numericScore = Number(score || 0);
-  const pct = Math.min(100, Math.max(6, Math.round((numericScore / 30) * 100)));
-  let color = "var(--success)";
-  if (numericScore >= 30) color = "var(--danger)";
-  else if (numericScore >= 18) color = "#d97706";
-  else if (numericScore >= 10) color = "#ca8a04";
+  const pct = numericScore === 0 ? 0 : Math.min(100, Math.max(8, Math.round((numericScore / 30) * 100)));
+  let color = "var(--text-secondary)";
+  let barColor = "#cbd5e1";
+  if (numericScore >= 30) {
+    color = "var(--danger)";
+    barColor = "var(--danger)";
+  } else if (numericScore >= 10) {
+    color = "var(--warning)";
+    barColor = "var(--warning)";
+  }
 
   return (
     <div className="risk-meter">
       <div className="risk-track" aria-hidden="true">
-        <div className="risk-fill" style={{ width: `${pct}%`, backgroundColor: color }} />
+        <div className="risk-fill" style={{ width: `${pct}%`, backgroundColor: barColor }} />
       </div>
       <span className="mono" style={{ fontSize: "0.8125rem", fontWeight: 600, color }}>
         {numericScore} pts
@@ -112,6 +117,8 @@ export default function AdminDashboard() {
   const lastSummaryFetchAtRef = useRef(0);
 
   const [activeTab, setActiveTab] = useState("SESSIONS");
+  const [integrationsSubtab, setIntegrationsSubtab] = useState("PARTNERS");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -945,15 +952,112 @@ export default function AdminDashboard() {
       <a href="#admin-main" className="skip-link visually-hidden">
         Skip to main content
       </a>
-      <AppHeader sectionLabel="Admin Console" brandTo="/admin" />
+      <AppHeader
+        sectionLabel="Admin Console"
+        brandTo="/admin"
+        leftSlot={
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm admin-mobile-toggle"
+            aria-expanded={sidebarOpen}
+            aria-controls="admin-sidebar-nav"
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            {sidebarOpen ? "Close" : "Menu"}
+          </button>
+        }
+      />
 
-      <main id="admin-main" className="container" tabIndex={-1}>
+      <div className="admin-layout">
+        <aside
+          id="admin-sidebar-nav"
+          className={`admin-sidebar ${sidebarOpen ? "admin-sidebar--open" : ""}`}
+          aria-label="Admin workspace navigation"
+        >
+          <p className="admin-sidebar__section">Monitoring</p>
+          <div role="tablist" aria-label="Admin console sections" onKeyDown={handleTabKeyDown} style={{ display: "grid", gap: "0.25rem" }}>
+            <button
+              ref={sessionsTabRef}
+              id="admin-tab-sessions"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "SESSIONS"}
+              tabIndex={activeTab === "SESSIONS" ? 0 : -1}
+              className={`admin-nav-btn ${activeTab === "SESSIONS" ? "admin-nav-btn--active" : ""}`}
+              onClick={() => {
+                setActiveTab("SESSIONS");
+                setSidebarOpen(false);
+              }}
+            >
+              <span>Sessions</span>
+              <span className="admin-nav-count mono">{counts.ALL}</span>
+            </button>
+
+            <button
+              ref={examsTabRef}
+              id="admin-tab-exams"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "EXAMS"}
+              tabIndex={activeTab === "EXAMS" ? 0 : -1}
+              className={`admin-nav-btn ${activeTab === "EXAMS" ? "admin-nav-btn--active" : ""}`}
+              onClick={() => {
+                setActiveTab("EXAMS");
+                setSidebarOpen(false);
+              }}
+            >
+              <span>Exam Management</span>
+              <span className="admin-nav-count mono">{exams.length}</span>
+            </button>
+          </div>
+
+          <p className="admin-sidebar__section" style={{ marginTop: "0.5rem" }}>
+            Platform &amp; Compliance
+          </p>
+          <button
+            type="button"
+            className={`admin-nav-btn ${activeTab === "INTEGRATIONS" ? "admin-nav-btn--active" : ""}`}
+            onClick={() => {
+              setActiveTab("INTEGRATIONS");
+              setSidebarOpen(false);
+            }}
+          >
+            <span>Integrations</span>
+            <span className="admin-nav-count mono">SDK / LTI</span>
+          </button>
+          <button
+            type="button"
+            className={`admin-nav-btn ${activeTab === "GOVERNANCE" ? "admin-nav-btn--active" : ""}`}
+            onClick={() => {
+              setActiveTab("GOVERNANCE");
+              setSidebarOpen(false);
+            }}
+          >
+            <span>Organizations &amp; Privacy</span>
+          </button>
+        </aside>
+
+        <main id="admin-main" className="admin-content" tabIndex={-1}>
         <div className="page-title-row">
           <div>
-            <h1 className="page-title">Proctoring Overview</h1>
+            <h1 className="page-title">
+              {activeTab === "EXAMS"
+                ? "Assessments & Exam Builder"
+                : activeTab === "INTEGRATIONS"
+                ? "Partner API, SDK & LMS Integrations"
+                : activeTab === "GOVERNANCE"
+                ? "Organizations & Privacy Governance"
+                : "Proctoring Overview"}
+            </h1>
             <p className="page-subtitle">
-              Audit active and completed exam sessions, academic scores, and integrity events.
-              {lastUpdated && (
+              {activeTab === "EXAMS"
+                ? "Publish, bulk-import, edit, and archive multi-format assessments."
+                : activeTab === "INTEGRATIONS"
+                ? "Manage external B2B partner API keys, webhooks, JS SDK embeds, and LTI 1.3 Advantage tools."
+                : activeTab === "GOVERNANCE"
+                ? "Configure tenant branding, proctoring sensitivity profiles, and GDPR retention policies."
+                : "Audit active and completed exam sessions, academic scores, and integrity events."}
+              {activeTab === "SESSIONS" && lastUpdated && (
                 <span>
                   {" "}
                   • Updated{" "}
@@ -967,94 +1071,77 @@ export default function AdminDashboard() {
             </p>
           </div>
 
-          <div className="header-actions">
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              onClick={handleFlagAbandoned}
-              disabled={flagging}
-            >
-              <FlagIcon size={14} />
-              <span>{flagging ? "Scanning..." : "Flag Abandoned"}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn--primary btn--sm"
-              onClick={() => {
-                fetchAttempts({ forceSummary: true });
-                fetchExams();
-                fetchPendingGrading();
-              }}
-              disabled={refreshing}
-            >
-              <RefreshIcon size={15} />
-              <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              onClick={() => setPartnerModalOpen(true)}
-            >
-              Partner API &amp; SDK
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              onClick={() => setLtiModalOpen(true)}
-            >
-              LMS / LTI 1.3
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              onClick={() => setOrgModalOpen(true)}
-            >
-              Organizations &amp; Privacy
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              onClick={handleExportCsv}
-            >
-              Export CSV
-            </button>
-          </div>
+          {activeTab === "SESSIONS" && (
+            <div className="header-actions" style={{ flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={handleFlagAbandoned}
+                disabled={flagging}
+              >
+                <FlagIcon size={14} />
+                <span>{flagging ? "Scanning..." : "Flag Abandoned"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={handleExportCsv}
+              >
+                Export CSV
+              </button>
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={() => {
+                  fetchAttempts({ forceSummary: true });
+                  fetchExams();
+                  fetchPendingGrading();
+                }}
+                disabled={refreshing}
+              >
+                <RefreshIcon size={15} />
+                <span>{refreshing ? "Refreshing..." : "Refresh"}</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* KPI SUMMARY STRIP */}
-        <section className="kpi-grid" aria-label="Session statistics">
-          <div className="card kpi-card">
-            <p className="kpi-label">Total Sessions</p>
-            <p className="kpi-value mono">{counts.ALL}</p>
-            <span className="kpi-meta">{counts.COMPLETED} completed normally</span>
-          </div>
-          <div className="card kpi-card">
-            <p className="kpi-label">Active Now</p>
-            <p className="kpi-value mono" style={{ color: "var(--info)" }}>
-              {counts.ONGOING}
-            </p>
-            <span className="kpi-meta">Live heartbeat monitored</span>
-          </div>
-          <div className="card kpi-card">
-            <p className="kpi-label">Flagged for Review</p>
-            <p className="kpi-value mono" style={{ color: "var(--warning)" }}>
-              {counts.FLAGGED}
-            </p>
-            <span className="kpi-meta">Elevated risk or abandoned</span>
-          </div>
-          <div className="card kpi-card">
-            <p className="kpi-label">Terminated</p>
-            <p className="kpi-value mono" style={{ color: "var(--danger)" }}>
-              {counts.TERMINATED}
-            </p>
-            <span className="kpi-meta">Auto-stopped on breach</span>
-          </div>
-          <div className="card kpi-card">
-            <p className="kpi-label">Average Score</p>
-            <p className="kpi-value mono">{avgScore !== null ? `${avgScore}%` : "—"}</p>
-            <span className="kpi-meta">Across graded submissions</span>
-          </div>
-        </section>
+        {/* KPI SUMMARY STRIP — shown exclusively in Sessions monitoring view */}
+        {activeTab === "SESSIONS" && (
+          <section className="kpi-grid" aria-label="Session statistics">
+            <div className="card kpi-card">
+              <p className="kpi-label">Total Sessions</p>
+              <p className="kpi-value mono">{counts.ALL}</p>
+              <span className="kpi-meta">{counts.COMPLETED} completed normally</span>
+            </div>
+            <div className="card kpi-card">
+              <p className="kpi-label">Active Now</p>
+              <p className="kpi-value mono" style={{ color: "var(--info)" }}>
+                {counts.ONGOING}
+              </p>
+              <span className="kpi-meta">Live heartbeat monitored</span>
+            </div>
+            <div className="card kpi-card">
+              <p className="kpi-label">Flagged for Review</p>
+              <p className="kpi-value mono" style={{ color: "var(--warning)" }}>
+                {counts.FLAGGED}
+              </p>
+              <span className="kpi-meta">Elevated risk or abandoned</span>
+            </div>
+            <div className="card kpi-card">
+              <p className="kpi-label">Terminated</p>
+              <p className="kpi-value mono" style={{ color: "var(--danger)" }}>
+                {counts.TERMINATED}
+              </p>
+              <span className="kpi-meta">Auto-stopped on breach</span>
+            </div>
+            <div className="card kpi-card">
+              <p className="kpi-label">Average Score</p>
+              <p className="kpi-value mono">{avgScore !== null ? `${avgScore}%` : "—"}</p>
+              <span className="kpi-meta">Across graded submissions</span>
+            </div>
+          </section>
+        )}
 
         {notice && (
           <div className="alert alert--success" role="status" style={{ marginBottom: "1rem" }}>
@@ -1070,43 +1157,50 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {/* VIEW SWITCHER */}
-        <div
-          className="filter-tabs"
-          role="tablist"
-          aria-label="Admin console sections"
-          style={{ marginBottom: "1.25rem" }}
-          onKeyDown={handleTabKeyDown}
-        >
-          <button
-            ref={sessionsTabRef}
-            id="admin-tab-sessions"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "SESSIONS"}
-            tabIndex={activeTab === "SESSIONS" ? 0 : -1}
-            className={`filter-tab ${activeTab === "SESSIONS" ? "filter-tab--active" : ""}`}
-            onClick={() => setActiveTab("SESSIONS")}
-          >
-            <span>Sessions</span>
-            <span className="filter-count mono">{counts.ALL}</span>
-          </button>
-          <button
-            ref={examsTabRef}
-            id="admin-tab-exams"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "EXAMS"}
-            tabIndex={activeTab === "EXAMS" ? 0 : -1}
-            className={`filter-tab ${activeTab === "EXAMS" ? "filter-tab--active" : ""}`}
-            onClick={() => setActiveTab("EXAMS")}
-          >
-            <span>Exam Management</span>
-            <span className="filter-count mono">{exams.length}</span>
-          </button>
-        </div>
-
-        {activeTab === "EXAMS" ? (
+        {activeTab === "INTEGRATIONS" ? (
+          <div style={{ display: "grid", gap: "1rem" }}>
+            <div className="audit-subtabs" role="tablist" aria-label="Integration types">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={integrationsSubtab === "PARTNERS"}
+                className={`audit-subtab ${integrationsSubtab === "PARTNERS" ? "audit-subtab--active" : ""}`}
+                onClick={() => setIntegrationsSubtab("PARTNERS")}
+              >
+                Partner API &amp; SDK
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={integrationsSubtab === "LTI"}
+                className={`audit-subtab ${integrationsSubtab === "LTI" ? "audit-subtab--active" : ""}`}
+                onClick={() => setIntegrationsSubtab("LTI")}
+              >
+                LMS / LTI 1.3
+              </button>
+            </div>
+            {integrationsSubtab === "PARTNERS" ? (
+              <PartnerIntegrationsModal
+                open
+                inline
+                onUnauthorized={() => navigate("/", { replace: true })}
+              />
+            ) : (
+              <LtiPlatformsModal
+                open
+                inline
+                exams={exams}
+                onUnauthorized={() => navigate("/", { replace: true })}
+              />
+            )}
+          </div>
+        ) : activeTab === "GOVERNANCE" ? (
+          <OrgGovernanceModal
+            open
+            inline
+            onUnauthorized={() => navigate("/", { replace: true })}
+          />
+        ) : activeTab === "EXAMS" ? (
           <div role="tabpanel" aria-labelledby="admin-tab-exams" style={{ display: "grid", gap: "1.25rem" }}>
             {/* CONFIGURED EXAMS TABLE */}
             <section className="card" style={{ padding: "1.25rem" }}>
@@ -1155,8 +1249,8 @@ export default function AdminDashboard() {
                   </caption>
                   <thead>
                     <tr>
-                      <th scope="col">Exam ID</th>
-                      <th scope="col">Title</th>
+                      <th scope="col" style={{ width: "16%" }}>Exam ID</th>
+                      <th scope="col" style={{ width: "44%" }}>Title</th>
                       <th scope="col">Duration</th>
                       <th scope="col">Questions</th>
                       <th scope="col">Status</th>
@@ -1174,15 +1268,15 @@ export default function AdminDashboard() {
                         return (
                           <tr key={ex.exam_id}>
                             <th scope="row" className="mono">
-                              {ex.exam_id}
+                              <span className="cell-truncate" title={ex.exam_id}>{ex.exam_id}</span>
                             </th>
                             <td data-label="Title">
-                              <div className="cell-stack">
+                              <div className="cell-stack" style={{ maxWidth: 420 }}>
                                 <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
                                   {ex.title}
                                 </span>
                                 {ex.description && (
-                                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                                  <span className="cell-wrap" style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
                                     {ex.description}
                                   </span>
                                 )}
@@ -1251,7 +1345,7 @@ export default function AdminDashboard() {
                   <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.2rem 0 0" }}>
                     {editingExamId
                       ? "Modify assessment metadata or question items. Saving an archived exam automatically reactivates it."
-                      : "Author a complete multi-question multiple-choice exam with 2–6 options per item."}
+                      : "Author multi-format assessments combining MCQ, multi-select, written responses, sandboxed coding, and file exercises."}
                   </p>
                 </div>
 
@@ -1997,8 +2091,10 @@ export default function AdminDashboard() {
                       return (
                         <tr key={a.id}>
                           <th scope="row">
-                            <div style={{ display: "flex", flexDirection: "column" }}>
-                              <span>{a.user_id || "Unknown"}</span>
+                            <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                              <span className="cell-truncate" title={a.user_id || "Unknown"}>
+                                {a.user_id || "Unknown"}
+                              </span>
                               <span
                                 className="mono"
                                 style={{
@@ -2012,7 +2108,11 @@ export default function AdminDashboard() {
                             </div>
                           </th>
                           <td data-label="Exam">
-                            <span className="mono" style={{ fontSize: "0.8125rem" }}>
+                            <span
+                              className="mono cell-truncate"
+                              style={{ fontSize: "0.8125rem", maxWidth: 165 }}
+                              title={a.exam_id}
+                            >
                               {a.exam_id}
                             </span>
                           </td>
@@ -2157,7 +2257,8 @@ export default function AdminDashboard() {
             </nav>
           </div>
         )}
-      </main>
+        </main>
+      </div>
 
       {/* ARCHIVE EXAM CONFIRMATION DIALOG */}
       <ConfirmDialog

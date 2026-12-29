@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import ConfirmDialog from "../components/ConfirmDialog";
 import CodeEditor from "../components/CodeEditor";
+import { BrandEmblem } from "../components/BrandLogo";
+import FileDropzone from "../components/FileDropzone";
+import InlineCodeText from "../components/InlineCodeText";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -10,7 +13,6 @@ import {
   FlagIcon,
   LogOutIcon,
   RefreshIcon,
-  ShieldCheckIcon,
   XCircleIcon,
 } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
@@ -123,10 +125,13 @@ export default function Exam() {
   const location = useLocation();
   const backup = useMemo(() => readSessionBackup(), []);
 
-  const attemptId = location.state?.attemptId ?? backup?.attemptId ?? null;
-  const examId = location.state?.examId ?? backup?.examId ?? "ai_exam_1";
+  const [attemptId, setAttemptId] = useState(() => location.state?.attemptId ?? backup?.attemptId ?? null);
+  const [examId, setExamId] = useState(() => location.state?.examId ?? backup?.examId ?? "ai_exam_1");
   const initialExpiresAt = location.state?.expiresAt ?? backup?.expiresAt ?? null;
-  const identityTracking = location.state?.identityTracking ?? backup?.identityTracking ?? null;
+  const [identityTracking, setIdentityTracking] = useState(
+    () => location.state?.identityTracking ?? backup?.identityTracking ?? null
+  );
+  const [hydratingSession, setHydratingSession] = useState(() => !attemptId);
 
   const [examMeta, setExamMeta] = useState(location.state?.examMeta ?? null);
   const [expiresAt, setExpiresAt] = useState(initialExpiresAt);
@@ -322,11 +327,45 @@ export default function Exam() {
       : `${examMeta?.title || "Active Exam"} | SecureExam`;
   }, [examMeta?.title, submitted, terminated]);
 
-  // Require an active verified attemptId
+  // Hydrate active verified attempt from server on direct URL / refresh when state/backup is missing
   useEffect(() => {
-    if (!attemptId) {
-      navigate("/face-verify", { replace: true });
+    if (attemptId) {
+      setHydratingSession(false);
+      return undefined;
     }
+    let cancelled = false;
+    setHydratingSession(true);
+    apiRequest("/attempts/active", {
+      onUnauthorized: () => {
+        if (!cancelled) navigate("/", { replace: true });
+      },
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const active = res?.active_attempt;
+        if (active && active.attempt_id && active.face_registered !== false) {
+          setAttemptId(active.attempt_id);
+          if (active.exam_id) setExamId(active.exam_id);
+          if (active.exam) setExamMeta(active.exam);
+          if (active.expires_at) setExpiresAt(active.expires_at);
+          if (typeof active.remaining_seconds === "number") {
+            setTimerSeconds(Math.max(0, active.remaining_seconds));
+          }
+          if (active.draft_answers && typeof active.draft_answers === "object") {
+            setAnswers(active.draft_answers);
+          }
+          if (active.identity_tracking) setIdentityTracking(active.identity_tracking);
+          setHydratingSession(false);
+        } else {
+          navigate("/face-verify", { replace: true });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) navigate("/face-verify", { replace: true });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [attemptId, navigate]);
 
   // Fetch server-side question bank (single source of truth)
@@ -848,11 +887,11 @@ export default function Exam() {
   }
 
   // ---------------- LOADING / ERROR STATE ----------------
-  if (loadingExam || loadError || questions.length === 0) {
+  if (hydratingSession || loadingExam || loadError || questions.length === 0) {
     return (
       <main className="center-screen">
         <section className="card status-panel">
-          {loadingExam ? (
+          {hydratingSession || loadingExam ? (
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.875rem" }}>
               <span className="spinner" style={{ width: 28, height: 28, color: "var(--primary)" }} aria-hidden="true" />
               <p style={{ margin: 0, color: "var(--text-secondary)", fontWeight: 500 }}>
@@ -1027,11 +1066,9 @@ export default function Exam() {
       {/* Sticky Exam Header */}
       <header className="exam-header">
         <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-          <span className="brand-mark">
-            <ShieldCheckIcon size={18} />
-          </span>
+          <BrandEmblem size={30} />
           <div>
-            <div style={{ fontWeight: 700, fontSize: "0.95rem", lineHeight: 1.2 }}>
+            <div style={{ fontFamily: "var(--font-display)", fontWeight: 700, fontSize: "0.95rem", lineHeight: 1.2 }}>
               {examMeta?.title || "SecureExam Assessment"}
             </div>
             <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
@@ -1091,16 +1128,16 @@ export default function Exam() {
           <section className="card question-card" aria-label={`Question ${current + 1} of ${questions.length}`}>
             <div className="question-meta">
               <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
-                <span className="badge badge--ongoing mono">
+                <span className="mono" style={{ fontSize: "0.84375rem", fontWeight: 700, color: "var(--text-primary)" }}>
                   Question {current + 1} / {questions.length}
                 </span>
                 {activeType !== "mcq_single" && (
-                  <span className="badge badge--neutral">
+                  <span className="meta-tag">
                     {QUESTION_TYPE_LABELS[activeType] || activeType}
                   </span>
                 )}
                 {activePoints > 1 && (
-                  <span className="badge badge--neutral mono">{activePoints} pts</span>
+                  <span className="meta-tag mono">{activePoints} pts</span>
                 )}
                 {activeAnswered && (
                   <span className="badge badge--completed">Answered</span>
@@ -1121,7 +1158,9 @@ export default function Exam() {
 
             {activeType === "mcq_multi" ? (
               <fieldset className="options-fieldset">
-                <legend className="question-prompt">{activeQuestion.question}</legend>
+                <legend className="question-prompt">
+                  <InlineCodeText text={activeQuestion.question} />
+                </legend>
                 <p style={{ margin: "0 0 0.75rem", fontSize: "0.8125rem", color: "var(--text-muted)" }}>
                   Select all that apply.
                 </p>
@@ -1161,7 +1200,7 @@ export default function Exam() {
             ) : activeType === "short_answer" ? (
               <div className="form-field" style={{ marginBlockEnd: 0 }}>
                 <label htmlFor={`short-answer-${current}`} className="question-prompt" style={{ display: "block", marginBottom: "0.75rem" }}>
-                  {activeQuestion.question}
+                  <InlineCodeText text={activeQuestion.question} />
                 </label>
                 <textarea
                   id={`short-answer-${current}`}
@@ -1193,7 +1232,9 @@ export default function Exam() {
               </div>
             ) : activeType === "exercise_upload" ? (
               <div style={{ display: "grid", gap: "0.875rem" }}>
-                <div className="question-prompt">{activeQuestion.question}</div>
+                <div className="question-prompt">
+                  <InlineCodeText text={activeQuestion.question} />
+                </div>
                 {activeMeta.instructions && (
                   <div className="alert alert--info" style={{ marginBottom: 0 }}>
                     <span>{activeMeta.instructions}</span>
@@ -1238,67 +1279,47 @@ export default function Exam() {
                       : ""}
                     )
                   </label>
-                  <input
+                  <FileDropzone
                     id={`exercise-file-${current}`}
-                    type="file"
-                    className="form-input"
                     accept={
                       Array.isArray(activeMeta.allowed_extensions) &&
                       activeMeta.allowed_extensions.length > 0
                         ? activeMeta.allowed_extensions.join(",")
                         : undefined
                     }
+                    fileName={answers[current]?.file_name || ""}
+                    fileMeta={answers[current]?.file_size ? formatBytes(answers[current].file_size) : ""}
+                    hint={`Max ${Number(activeMeta.max_file_mb || 5)} MB${
+                      Array.isArray(activeMeta.allowed_extensions) && activeMeta.allowed_extensions.length > 0
+                        ? ` · ${activeMeta.allowed_extensions.join(", ")}`
+                        : ""
+                    }`}
                     onChange={handleExerciseFileChange}
+                    onClear={() => {
+                      const prevObj =
+                        answers[current] && typeof answers[current] === "object"
+                          ? { ...answers[current] }
+                          : {};
+                      delete prevObj.file_name;
+                      delete prevObj.file_type;
+                      delete prevObj.file_size;
+                      delete prevObj.data_uri;
+                      updateCurrentAnswer(
+                        prevObj.notes && prevObj.notes.trim() ? prevObj : undefined
+                      );
+                    }}
                   />
                   {uploadError && (
                     <p role="alert" style={{ color: "var(--danger)", fontSize: "0.8125rem", margin: "0.35rem 0 0" }}>
                       {uploadError}
                     </p>
                   )}
-                  {answers[current]?.file_name && (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "0.5rem",
-                        marginTop: "0.5rem",
-                        padding: "0.5rem 0.75rem",
-                        borderRadius: "var(--radius-md)",
-                        background: "var(--bg-subtle)",
-                        border: "1px solid var(--border)",
-                      }}
-                    >
-                      <span className="mono" style={{ fontSize: "0.8125rem" }}>
-                        {answers[current].file_name} ({formatBytes(answers[current].file_size)})
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--sm"
-                        onClick={() => {
-                          const prevObj =
-                            answers[current] && typeof answers[current] === "object"
-                              ? { ...answers[current] }
-                              : {};
-                          delete prevObj.file_name;
-                          delete prevObj.file_type;
-                          delete prevObj.file_size;
-                          delete prevObj.data_uri;
-                          updateCurrentAnswer(
-                            prevObj.notes && prevObj.notes.trim() ? prevObj : undefined
-                          );
-                        }}
-                      >
-                        Remove file
-                      </button>
-                    </div>
-                  )}
                 </div>
               </div>
             ) : activeType === "coding" ? (
               <div className="form-field" style={{ marginBlockEnd: 0 }}>
                 <div className="question-prompt" style={{ marginBottom: "0.75rem" }}>
-                  {activeQuestion.question}
+                  <InlineCodeText text={activeQuestion.question} />
                 </div>
                 <CodeEditor
                   key={`code-editor-${current}`}
@@ -1345,7 +1366,9 @@ export default function Exam() {
               </div>
             ) : (
               <fieldset className="options-fieldset">
-                <legend className="question-prompt">{activeQuestion.question}</legend>
+                <legend className="question-prompt">
+                  <InlineCodeText text={activeQuestion.question} />
+                </legend>
 
                 {(activeQuestion.options || []).map((opt, idx) => {
                   const isSelected = answers[current] === idx;
@@ -1465,7 +1488,7 @@ export default function Exam() {
                   <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--success)" }} /> Answered
                 </span>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#d97706" }} /> Flagged
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--warning)" }} /> Flagged
                 </span>
               </div>
             </section>
@@ -1481,6 +1504,47 @@ export default function Exam() {
           </aside>
         </div>
       </main>
+
+      {/* Sticky mobile quick-nav bar */}
+      <nav className="exam-mobile-bar" aria-label="Quick question navigation">
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          disabled={current === 0}
+          onClick={() => {
+            setUploadError("");
+            setCurrent((c) => Math.max(0, c - 1));
+          }}
+        >
+          <ChevronLeftIcon size={15} />
+          <span>Prev</span>
+        </button>
+        <span className="mono" style={{ fontSize: "0.8125rem", fontWeight: 700, color: "var(--text-primary)" }}>
+          Q {current + 1} / {questions.length} · {answeredCount} done
+        </span>
+        {current < questions.length - 1 ? (
+          <button
+            type="button"
+            className="btn btn--primary btn--sm"
+            onClick={() => {
+              setUploadError("");
+              setCurrent((c) => Math.min(questions.length - 1, c + 1));
+            }}
+          >
+            <span>Next</span>
+            <ChevronRightIcon size={15} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn--success btn--sm"
+            onClick={() => setConfirmOpen(true)}
+            disabled={submitting}
+          >
+            Submit
+          </button>
+        )}
+      </nav>
     </div>
   );
 }

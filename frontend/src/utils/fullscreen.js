@@ -1,5 +1,7 @@
 // utils/fullscreen.js
 
+const FULLSCREEN_TIMEOUT_MS = 700;
+
 // ---------------- CHECK FULLSCREEN SUPPORT ----------------
 export const isFullscreenSupported = () => {
   if (typeof document === "undefined") return false;
@@ -29,24 +31,46 @@ export const isFullscreen = () => {
 };
 
 // ---------------- ENTER FULLSCREEN ----------------
+// Races the browser request against a short timeout so an unsettled fullscreen
+// promise (e.g., expired transient user activation or headless/webview policy)
+// can never deadlock exam navigation.
 export const enterFullscreen = async () => {
   if (typeof document === "undefined") return false;
   if (isFullscreen()) return true;
   const element = document.documentElement;
 
+  let reqPromise = null;
   try {
     if (element?.requestFullscreen) {
-      await element.requestFullscreen();
+      reqPromise = element.requestFullscreen();
     } else if (element?.webkitRequestFullscreen) {
-      await element.webkitRequestFullscreen();
+      reqPromise = element.webkitRequestFullscreen();
     } else if (element?.mozRequestFullScreen) {
-      await element.mozRequestFullScreen();
+      reqPromise = element.mozRequestFullScreen();
     } else if (element?.msRequestFullscreen) {
-      await element.msRequestFullscreen();
+      reqPromise = element.msRequestFullscreen();
     }
   } catch (err) {
     console.error("Fullscreen request failed:", err);
+    return isFullscreen();
   }
+
+  if (reqPromise && typeof reqPromise.then === "function") {
+    let timerId = null;
+    try {
+      await Promise.race([
+        reqPromise.catch((err) => {
+          console.error("Fullscreen request failed:", err);
+        }),
+        new Promise((resolve) => {
+          timerId = setTimeout(resolve, FULLSCREEN_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+    }
+  }
+
   return isFullscreen();
 };
 

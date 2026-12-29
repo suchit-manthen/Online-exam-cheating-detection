@@ -24,7 +24,12 @@ const mockFetch = (routes = {}) =>
     const path = new URL(url).pathname;
     const handler = routes[path];
     if (handler) return handler(init);
-    if (path === "/health") return jsonResponse({ status: "ok" });
+    if (path === "/health") {
+      return jsonResponse({
+        status: "ok",
+        capabilities: { phone_detection: "disabled", liveness_check: "enabled" },
+      });
+    }
     return jsonResponse({ error: "not found" }, 404);
   });
 
@@ -45,41 +50,58 @@ describe("Landing", () => {
     vi.restoreAllMocks();
   });
 
-  it("defaults to the light theme, toggles to dark and persists the choice", async () => {
+  it("defaults to the light theme, toggles to dark, persists the choice, and reports honest free-tier health", async () => {
     mockFetch();
     renderLanding();
 
     const root = screen.getByTestId("landing-root");
     expect(root).toHaveAttribute("data-theme", "light");
 
-    const lightBtn = screen.getByRole("button", { name: /^light$/i });
-    const darkBtn = screen.getByRole("button", { name: /^dark$/i });
-    expect(lightBtn).toHaveAttribute("aria-pressed", "true");
+    const toggleBtn = screen.getByRole("button", { name: /switch to dark theme/i });
+    expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
 
-    fireEvent.click(darkBtn);
+    fireEvent.click(toggleBtn);
     expect(root).toHaveAttribute("data-theme", "dark");
-    expect(darkBtn).toHaveAttribute("aria-pressed", "true");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
 
-    fireEvent.click(lightBtn);
+    const lightToggle = screen.getByRole("button", { name: /switch to light theme/i });
+    expect(lightToggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(lightToggle);
     expect(root).toHaveAttribute("data-theme", "light");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("health-pill")).toHaveTextContent("API Online · MediaPipe + Liveness")
+    );
+  });
+
+  it("reports YOLO11 only when backend /health reports phone_detection active", async () => {
+    mockFetch({
+      "/health": async () =>
+        jsonResponse({
+          status: "ok",
+          capabilities: { phone_detection: "yolo11n", liveness_check: "enabled" },
+        }),
+    });
+    renderLanding();
 
     await waitFor(() =>
       expect(screen.getByTestId("health-pill")).toHaveTextContent("API Online · MediaPipe + YOLO11")
     );
   });
 
-  it("restores a persisted dark theme and shows the demo fallback when the API is offline", async () => {
+  it("restores a persisted dark theme and shows an honest retryable offline pill when the API is unreachable", async () => {
     localStorage.setItem(THEME_STORAGE_KEY, "dark");
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
     renderLanding();
 
     expect(screen.getByTestId("landing-root")).toHaveAttribute("data-theme", "dark");
-    await waitFor(() => expect(screen.getByTestId("health-pill")).toHaveTextContent("Demo Preview Ready"));
+    await waitFor(() =>
+      expect(screen.getByTestId("health-pill")).toHaveTextContent("API Waking / Offline · Retry")
+    );
   });
 
-  it("switches telemetry scenarios with overlays and violation tiers", () => {
+  it("switches telemetry scenarios with overlays, violation tiers, and play/pause control", () => {
     mockFetch();
     renderLanding();
 
@@ -102,20 +124,26 @@ describe("Landing", () => {
 
     fireEvent.click(pills.getByRole("button", { name: /Look Away/ }));
     expect(screen.getByTestId("violation-tier")).toHaveTextContent("SOFT (REVIEW ONLY)");
+
+    const pauseBtn = pills.getByRole("button", { name: /pause demo video/i });
+    fireEvent.click(pauseBtn);
+    expect(pills.getByRole("button", { name: /play demo video/i })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("switches B2B integration code tabs and copies the snippet", async () => {
+  it("supports arrow-key tab switching and reports honest clipboard copy success and failure", async () => {
     mockFetch();
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     renderLanding();
 
-    const panel = screen.getByTestId("code-panel");
-    expect(screen.getByRole("tab", { name: "JS SDK" })).toHaveAttribute("aria-selected", "true");
-    expect(panel).toHaveTextContent("SecureExamProctor.start");
+    const sdkTab = screen.getByRole("tab", { name: "JS SDK" });
+    const webhooksTab = screen.getByRole("tab", { name: "Webhooks" });
+    expect(sdkTab).toHaveAttribute("aria-selected", "true");
+    expect(sdkTab).toHaveAttribute("tabindex", "0");
+    expect(webhooksTab).toHaveAttribute("tabindex", "-1");
 
-    fireEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
-    expect(screen.getByRole("tab", { name: "Webhooks" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(screen.getByRole("tablist"), { key: "ArrowRight" });
+    expect(webhooksTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("code-panel")).toHaveTextContent("X-SecureExam-Signature");
 
     fireEvent.click(screen.getByRole("tab", { name: "LTI 1.3" }));
@@ -124,6 +152,27 @@ describe("Landing", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(screen.getByRole("button", { name: /Copied/ })).toBeInTheDocument());
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("/lti/launch"));
+
+    // Simulate clipboard failure: button must NOT claim "Copied"
+    writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    fireEvent.click(screen.getByRole("button", { name: /Copied/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Copy failed/i })).toBeInTheDocument()
+    );
+  });
+
+  it("opens the mobile menu with section links and Sign In", () => {
+    mockFetch();
+    renderLanding();
+
+    const menuBtn = screen.getByRole("button", { name: /^menu$/i });
+    expect(menuBtn).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(menuBtn);
+    expect(screen.getByRole("button", { name: /^close$/i })).toHaveAttribute("aria-expanded", "true");
+    const mobileNav = screen.getByRole("navigation", { name: /mobile navigation/i });
+    expect(within(mobileNav).getByRole("link", { name: "Sign In" })).toHaveAttribute("href", "/login");
+    expect(within(mobileNav).getByRole("link", { name: "Capabilities" })).toBeInTheDocument();
   });
 
   it("launches the 1-click student demo and stores the session", async () => {
@@ -168,13 +217,15 @@ describe("Landing", () => {
     await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/report/signed-report-token"));
   });
 
-  it("shows a friendly inline error when the demo backend is offline", async () => {
+  it("shows an in-viewport recovery error with Retry when the demo backend is unreachable", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
     renderLanding();
 
     fireEvent.click(screen.getByRole("button", { name: "Try Student Exam (1-Click Demo)" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/demo backend is offline/i);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/could not reach the demo server/i);
+    expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(localStorage.getItem("proctor_jwt_token")).toBeNull();
   });
