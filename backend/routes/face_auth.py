@@ -2,7 +2,11 @@ from flask import Blueprint, jsonify, request
 
 from config import Config
 from db.attempts import get_attempt_owner, save_face_embedding
-from proctoring.face import check_enrollment_liveness, extract_face
+from proctoring.face import (
+    check_enrollment_liveness,
+    compute_enrollment_baseline,
+    extract_face,
+)
 from proctoring.face_auth import (
     LITE_PRESENCE_SENTINEL,
     average_embeddings,
@@ -13,7 +17,7 @@ from proctoring.face_auth import (
 from routes import api_error
 from schemas import decode_base64_image, parse_capture_face
 from services.auth_service import require_auth, user_owns_attempt
-from services.proctoring_service import cache_face_embedding
+from services.proctoring_service import cache_face_embedding, set_attempt_baseline
 from services.rate_limiter import rate_limit
 
 bp = Blueprint("face_auth", __name__)
@@ -126,6 +130,30 @@ def capture_face():
 
     liveness_verified = bool(liveness_enabled and liveness.get("passed"))
 
+    # Optional screen-edge gaze calibration frames (`gaze_calibration_frames: [left, right]`)
+    gaze_cal_landmarks = []
+    raw_cal_frames = raw_body.get("gaze_calibration_frames")
+    if isinstance(raw_cal_frames, list) and len(raw_cal_frames) > 0:
+        for raw_cal in raw_cal_frames[:4]:
+            if not isinstance(raw_cal, str) or not raw_cal.strip():
+                continue
+            try:
+                cal_img = decode_base64_image(raw_cal)
+                cal_extracted = extract_face(cal_img, return_landmarks=True)
+                if len(cal_extracted) == 4 and cal_extracted[1] == 1 and cal_extracted[3] is not None:
+                    gaze_cal_landmarks.append(cal_extracted[3])
+            except Exception:
+                continue
+
+    ref_shape = decoded_frames[0].shape if decoded_frames else None
+    enrollment_baseline = compute_enrollment_baseline(
+        landmarks_list,
+        frame_shape=ref_shape,
+        gaze_calibration_landmarks=gaze_cal_landmarks or None,
+    )
+    if enrollment_baseline is not None:
+        set_attempt_baseline(payload.attempt_id, enrollment_baseline)
+
     if not Config.ENABLE_FACE_IDENTITY:
         persisted = _persist_face_enrollment(
             payload.attempt_id,
@@ -144,6 +172,7 @@ def capture_face():
             "samples_used": len(valid_faces),
             "quality_hint": last_quality_hint,
             "liveness": liveness,
+            "baseline_calibrated": enrollment_baseline is not None,
         })
 
     if not is_identity_model_available():
@@ -165,6 +194,7 @@ def capture_face():
             "samples_used": len(valid_faces),
             "quality_hint": last_quality_hint,
             "liveness": liveness,
+            "baseline_calibrated": enrollment_baseline is not None,
         })
 
     embeddings = []
@@ -193,4 +223,5 @@ def capture_face():
         "samples_used": len(embeddings),
         "quality_hint": last_quality_hint,
         "liveness": liveness,
+        "baseline_calibrated": enrollment_baseline is not None,
     })

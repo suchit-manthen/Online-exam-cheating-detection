@@ -163,17 +163,44 @@ CREATE TABLE IF NOT EXISTS exams (
     description      TEXT NOT NULL DEFAULT '',
     duration_seconds INTEGER NOT NULL DEFAULT 1800,
     is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+    pool_size        INTEGER,
+    shuffle_options  BOOLEAN NOT NULL DEFAULT FALSE,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE exams
+    ADD COLUMN IF NOT EXISTS pool_size INTEGER;
+
+ALTER TABLE exams
+    ADD COLUMN IF NOT EXISTS shuffle_options BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS questions (
     id              SERIAL PRIMARY KEY,
     exam_id         TEXT NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
     prompt          TEXT NOT NULL,
-    options         JSONB NOT NULL,
-    correct_index   INTEGER NOT NULL,
+    options         JSONB DEFAULT '[]'::jsonb,
+    correct_index   INTEGER,
+    question_type   TEXT NOT NULL DEFAULT 'mcq_single'
+                    CHECK (question_type IN ('mcq_single', 'mcq_multi', 'short_answer', 'coding', 'exercise_upload')),
+    points          INTEGER NOT NULL DEFAULT 1 CHECK (points >= 0),
+    metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE questions
+    ADD COLUMN IF NOT EXISTS question_type TEXT NOT NULL DEFAULT 'mcq_single'
+        CHECK (question_type IN ('mcq_single', 'mcq_multi', 'short_answer', 'coding', 'exercise_upload'));
+
+ALTER TABLE questions
+    ADD COLUMN IF NOT EXISTS points INTEGER NOT NULL DEFAULT 1 CHECK (points >= 0);
+
+ALTER TABLE questions
+    ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE questions
+    ALTER COLUMN options DROP NOT NULL,
+    ALTER COLUMN options SET DEFAULT '[]'::jsonb,
+    ALTER COLUMN correct_index DROP NOT NULL;
 
 -- Ensure FK constraint exists on pre-existing databases created without it
 DO $$
@@ -206,5 +233,35 @@ CREATE TABLE IF NOT EXISTS submissions (
     answers         JSONB NOT NULL DEFAULT '{}'::jsonb,
     score           INTEGER,
     total_questions INTEGER,
+    question_grades JSONB NOT NULL DEFAULT '{}'::jsonb,
+    earned_points   DOUBLE PRECISION,
+    max_points      DOUBLE PRECISION,
+    grading_status  TEXT NOT NULL DEFAULT 'graded'
+                    CHECK (grading_status IN ('graded', 'pending_review')),
+    graded_by       TEXT,
+    graded_at       TIMESTAMPTZ,
     submitted_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS question_grades JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS earned_points DOUBLE PRECISION;
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS max_points DOUBLE PRECISION;
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS grading_status TEXT NOT NULL DEFAULT 'graded'
+        CHECK (grading_status IN ('graded', 'pending_review'));
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS graded_by TEXT;
+
+ALTER TABLE submissions
+    ADD COLUMN IF NOT EXISTS graded_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_submissions_grading_status
+    ON submissions (grading_status)
+    WHERE grading_status = 'pending_review';

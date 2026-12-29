@@ -101,6 +101,13 @@ function formatEventDetailsSummary(details) {
   if (typeof details.pitch_deg === "number") {
     parts.push(`pitch=${details.pitch_deg.toFixed(1)}°`);
   }
+  if (typeof details.dwell_seconds === "number") {
+    parts.push(`dwell=${details.dwell_seconds.toFixed(1)}s`);
+  }
+  if (typeof details.soft_window_count === "number") {
+    const mins = Math.max(1, Math.round((details.window_seconds || 300) / 60));
+    parts.push(`${details.soft_window_count} in ${mins}m`);
+  }
   if (
     typeof details.frames_analyzed === "number" &&
     typeof details.expected_min === "number"
@@ -128,6 +135,13 @@ export default function AttemptDetails() {
   const [reviewNotice, setReviewNotice] = useState("");
   const [reviewError, setReviewError] = useState("");
 
+  // Manual Assessment Grading state
+  const [gradeDrafts, setGradeDrafts] = useState({});
+  const gradeInitializedForIdRef = useRef(null);
+  const [savingGrades, setSavingGrades] = useState(false);
+  const [gradeNotice, setGradeNotice] = useState("");
+  const [gradeError, setGradeError] = useState("");
+
   // Evidence Lightbox state
   const [selectedEvidence, setSelectedEvidence] = useState(null);
   const lightboxRef = useRef(null);
@@ -151,9 +165,31 @@ export default function AttemptDetails() {
     setLoading(true);
     setReviewNotice("");
     setReviewError("");
+    setGradeNotice("");
+    setGradeError("");
     setSelectedEvidence(null);
     reviewInitializedForIdRef.current = null;
+    gradeInitializedForIdRef.current = null;
   }, [id]);
+
+  const syncGradeDraftsFromAttempt = useCallback(
+    (attemptObj, forceSync = false) => {
+      const qGrades = attemptObj?.submission?.question_grades;
+      if (!qGrades || typeof qGrades !== "object") return;
+      if (!forceSync && gradeInitializedForIdRef.current === String(id)) return;
+      const nextDrafts = {};
+      for (const [k, v] of Object.entries(qGrades)) {
+        if (!v || typeof v !== "object") continue;
+        nextDrafts[k] = {
+          earned_points: v.earned_points ?? 0,
+          feedback: v.feedback || "",
+        };
+      }
+      setGradeDrafts(nextDrafts);
+      gradeInitializedForIdRef.current = String(id);
+    },
+    [id]
+  );
 
   const syncReviewFormFromAttempt = useCallback(
     (attemptObj, forceSync = false) => {
@@ -183,6 +219,7 @@ export default function AttemptDetails() {
         setData(json);
         if (json?.attempt) {
           syncReviewFormFromAttempt(json.attempt, syncReview);
+          syncGradeDraftsFromAttempt(json.attempt, syncReview);
         }
       } catch (err) {
         if (reqSeq !== fetchSeqRef.current) return;
@@ -199,7 +236,7 @@ export default function AttemptDetails() {
         }
       }
     },
-    [id, navigate, syncReviewFormFromAttempt]
+    [id, navigate, syncReviewFormFromAttempt, syncGradeDraftsFromAttempt]
   );
 
   useEffect(() => {
@@ -246,6 +283,51 @@ export default function AttemptDetails() {
       setReviewError(err.message || "Failed to save proctor review decision.");
     } finally {
       setSubmittingReview(false);
+    }
+  };
+
+  const handleSaveManualGrades = async (e) => {
+    e.preventDefault();
+    const qGrades = data?.attempt?.submission?.question_grades || {};
+    const payloadGrades = {};
+    for (const [qKey, gMeta] of Object.entries(qGrades)) {
+      const qType = gMeta?.question_type || "mcq_single";
+      const needsManualControls =
+        gMeta?.status === "pending_manual" ||
+        gMeta?.status === "manually_graded" ||
+        ["short_answer", "exercise_upload", "coding"].includes(qType);
+      if (!needsManualControls) continue;
+      const draft = gradeDrafts[qKey] || {};
+      payloadGrades[qKey] = {
+        earned_points: Number(draft.earned_points ?? gMeta.earned_points ?? 0),
+        feedback: String(draft.feedback ?? gMeta.feedback ?? "").trim(),
+      };
+    }
+
+    if (Object.keys(payloadGrades).length === 0) return;
+
+    setSavingGrades(true);
+    setGradeError("");
+    setGradeNotice("");
+    try {
+      const res = await apiRequest(`/admin/attempts/${encodeURIComponent(id)}/grade`, {
+        method: "POST",
+        body: { grades: payloadGrades },
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      if (res?.attempt) {
+        setData(res);
+        syncGradeDraftsFromAttempt(res.attempt, true);
+      }
+      setGradeNotice("Manual grades saved and totals recalculated.");
+    } catch (err) {
+      if (err.status === 403) {
+        navigate("/", { replace: true });
+        return;
+      }
+      setGradeError(err.message || "Failed to save manual grades.");
+    } finally {
+      setSavingGrades(false);
     }
   };
 
@@ -309,7 +391,17 @@ export default function AttemptDetails() {
     );
   }
 
-  const { attempt, events = [] } = data;
+  const { attempt, events = [], questions = [] } = data;
+  const submission = attempt.submission;
+  const questionGrades = submission?.question_grades || {};
+  const studentAnswers = submission?.answers || {};
+  const gradeEntries = Object.entries(questionGrades);
+  const hasManualItems = gradeEntries.some(
+    ([, g]) =>
+      g?.status === "pending_manual" ||
+      g?.status === "manually_graded" ||
+      ["short_answer", "exercise_upload", "coding"].includes(g?.question_type)
+  );
   const eventCounts = attempt.event_counts ? Object.entries(attempt.event_counts) : [];
   const framesAnalyzed = Number(attempt.frames_analyzed ?? 0);
   const livenessVerified = Boolean(attempt.liveness_verified);
@@ -400,15 +492,21 @@ export default function AttemptDetails() {
           <div className="card kpi-card">
             <p className="kpi-label">Academic Score</p>
             <p className="kpi-value mono">
-              {attempt.submission
-                ? `${attempt.submission.score}/${attempt.submission.total_questions}`
+              {submission
+                ? submission.max_points !== undefined &&
+                  submission.max_points !== submission.total_questions
+                  ? `${submission.earned_points}/${submission.max_points} pts`
+                  : `${submission.score}/${submission.total_questions}`
                 : "—"}
             </p>
-            <span className="kpi-meta">
-              {attempt.submission
-                ? `${attempt.submission.percentage}% correct`
-                : "Not submitted"}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+              <span className="kpi-meta">
+                {submission ? `${submission.percentage}%` : "Not submitted"}
+              </span>
+              {submission?.grading_status === "pending_review" && (
+                <span className="badge badge--flagged">Pending Review</span>
+              )}
+            </div>
           </div>
 
           <div className="card kpi-card">
@@ -417,9 +515,9 @@ export default function AttemptDetails() {
               className="kpi-value mono"
               style={{
                 color:
-                  attempt.cheating_score >= 15
+                  attempt.cheating_score >= 30
                     ? "var(--danger)"
-                    : attempt.cheating_score >= 8
+                    : attempt.cheating_score >= 18
                     ? "var(--warning)"
                     : "var(--success)",
               }}
@@ -632,6 +730,231 @@ export default function AttemptDetails() {
           </form>
         </section>
 
+        {/* ASSESSMENT ANSWERS & MANUAL GRADING */}
+        {submission && gradeEntries.length > 0 && (
+          <section className="card" style={{ padding: "1.25rem", marginBottom: "1.5rem" }} aria-labelledby="assessment-grading-heading">
+            <div className="review-panel-header" style={{ marginBottom: "1rem" }}>
+              <div>
+                <h2 id="assessment-grading-heading" style={{ fontSize: "1.0625rem", margin: 0 }}>
+                  Assessment Responses &amp; Grading
+                </h2>
+                <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}>
+                  Total: <strong className="mono">{submission.earned_points ?? submission.score} / {submission.max_points ?? submission.total_questions} pts</strong>
+                  {submission.graded_by && (
+                    <span> • Graded by {submission.graded_by}</span>
+                  )}
+                </p>
+              </div>
+              <span
+                className={`badge ${
+                  submission.grading_status === "pending_review"
+                    ? "badge--flagged"
+                    : "badge--completed"
+                }`}
+              >
+                {submission.grading_status === "pending_review" ? "Pending Review" : "Graded"}
+              </span>
+            </div>
+
+            {gradeNotice && (
+              <div className="alert alert--success" role="status" style={{ marginBottom: "0.875rem" }}>
+                <CheckCircleIcon size={18} />
+                <span>{gradeNotice}</span>
+              </div>
+            )}
+
+            {gradeError && (
+              <div className="alert alert--error" role="alert" style={{ marginBottom: "0.875rem" }}>
+                <AlertTriangleIcon size={18} />
+                <span>{gradeError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveManualGrades} style={{ display: "grid", gap: "0.875rem" }}>
+              {gradeEntries.map(([qKey, gMeta]) => {
+                const idx = Number(qKey);
+                const qObj = Number.isInteger(idx) ? questions[idx] : null;
+                const qType = gMeta?.question_type || qObj?.question_type || "mcq_single";
+                const rawAns = studentAnswers[qKey];
+                const isEditable =
+                  gMeta?.status === "pending_manual" ||
+                  gMeta?.status === "manually_graded" ||
+                  ["short_answer", "exercise_upload", "coding"].includes(qType);
+                const draft = gradeDrafts[qKey] || {
+                  earned_points: gMeta?.earned_points ?? 0,
+                  feedback: gMeta?.feedback || "",
+                };
+
+                let renderedAnswer = "Unanswered";
+                if (qType === "mcq_single" && typeof rawAns === "number") {
+                  const optText = qObj?.options?.[rawAns];
+                  renderedAnswer = optText
+                    ? `${String.fromCharCode(65 + rawAns)}. ${optText}`
+                    : `Option ${rawAns}`;
+                } else if (qType === "mcq_multi" && Array.isArray(rawAns) && rawAns.length > 0) {
+                  renderedAnswer = rawAns
+                    .map((i) => {
+                      const optText = qObj?.options?.[i];
+                      return optText
+                        ? `${String.fromCharCode(65 + i)}. ${optText}`
+                        : `Option ${i}`;
+                    })
+                    .join("; ");
+                } else if (qType === "short_answer") {
+                  renderedAnswer =
+                    typeof rawAns === "string" && rawAns.trim()
+                      ? rawAns
+                      : rawAns?.text || "Unanswered";
+                } else if (qType === "exercise_upload") {
+                  if (rawAns && typeof rawAns === "object") {
+                    renderedAnswer = rawAns.notes || (rawAns.file_name ? "File attached" : "Unanswered");
+                  } else if (typeof rawAns === "string" && rawAns.trim()) {
+                    renderedAnswer = rawAns;
+                  }
+                } else if (qType === "coding") {
+                  renderedAnswer =
+                    typeof rawAns === "string"
+                      ? rawAns || "Unanswered"
+                      : rawAns?.code || "Unanswered";
+                }
+
+                const statusBadgeCls =
+                  gMeta?.status === "pending_manual"
+                    ? "badge--flagged"
+                    : gMeta?.status === "manually_graded"
+                    ? "badge--ongoing"
+                    : "badge--completed";
+
+                return (
+                  <div key={qKey} className="question-editor-card">
+                    <div className="question-editor-header">
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                        <span className="badge badge--neutral mono">Q{Number.isInteger(idx) ? idx + 1 : qKey}</span>
+                        <span className="badge badge--neutral">{qType}</span>
+                        <span className={`badge ${statusBadgeCls}`}>
+                          {String(gMeta?.status || "auto_graded").replace(/_/g, " ")}
+                        </span>
+                      </div>
+                      <span className="mono" style={{ fontSize: "0.875rem", fontWeight: 700 }}>
+                        {gMeta?.earned_points ?? 0} / {gMeta?.max_points ?? 1} pts
+                      </span>
+                    </div>
+
+                    {qObj?.question && (
+                      <div style={{ fontWeight: 600, fontSize: "0.9375rem" }}>{qObj.question}</div>
+                    )}
+
+                    <div
+                      style={{
+                        padding: "0.625rem 0.75rem",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border)",
+                        fontSize: "0.875rem",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      <strong>Student Answer: </strong>
+                      <span>{renderedAnswer}</span>
+                      {qType === "exercise_upload" && rawAns?.file_name && (
+                        <div style={{ marginTop: "0.4rem" }}>
+                          <span className="mono" style={{ fontSize: "0.8rem" }}>
+                            Attachment: {rawAns.file_name}
+                          </span>
+                          {typeof rawAns.data_uri === "string" &&
+                            rawAns.data_uri.startsWith("data:") && (
+                              <a
+                                href={rawAns.data_uri}
+                                download={rawAns.file_name}
+                                className="btn btn--secondary btn--sm"
+                                style={{ marginLeft: "0.6rem" }}
+                              >
+                                Download Attachment
+                              </a>
+                            )}
+                        </div>
+                      )}
+                    </div>
+
+                    {qObj?.metadata?.rubric && (
+                      <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                        <strong>Rubric: </strong>
+                        {qObj.metadata.rubric}
+                      </div>
+                    )}
+
+                    {isEditable ? (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "minmax(120px, 160px) 1fr",
+                          gap: "0.75rem",
+                          alignItems: "start",
+                        }}
+                      >
+                        <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                          <label htmlFor={`grade-pts-${qKey}`} className="form-label">
+                            Points (max {gMeta?.max_points ?? 1})
+                          </label>
+                          <input
+                            id={`grade-pts-${qKey}`}
+                            type="number"
+                            step="0.5"
+                            min={0}
+                            max={gMeta?.max_points ?? 1}
+                            className="form-input mono"
+                            aria-label={`Points for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
+                            value={draft.earned_points}
+                            onChange={(e) =>
+                              setGradeDrafts((prev) => ({
+                                ...prev,
+                                [qKey]: { ...draft, earned_points: e.target.value },
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                          <label htmlFor={`grade-fb-${qKey}`} className="form-label">
+                            Grader Feedback
+                          </label>
+                          <input
+                            id={`grade-fb-${qKey}`}
+                            className="form-input"
+                            placeholder="Optional feedback for candidate..."
+                            aria-label={`Feedback for Question ${Number.isInteger(idx) ? idx + 1 : qKey}`}
+                            value={draft.feedback}
+                            onChange={(e) =>
+                              setGradeDrafts((prev) => ({
+                                ...prev,
+                                [qKey]: { ...draft, feedback: e.target.value },
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      gMeta?.feedback && (
+                        <div style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
+                          <strong>Auto-grader note: </strong>
+                          {gMeta.feedback}
+                        </div>
+                      )
+                    )}
+                  </div>
+                );
+              })}
+
+              {hasManualItems && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button type="submit" className="btn btn--primary" disabled={savingGrades}>
+                    {savingGrades ? "Saving Grades..." : "Save Grades"}
+                  </button>
+                </div>
+              )}
+            </form>
+          </section>
+        )}
+
         {/* CHRONOLOGICAL EVENT TIMELINE */}
         <section aria-labelledby="timeline-heading">
           <h2 id="timeline-heading" style={{ fontSize: "1.0625rem", margin: "0 0 0.875rem" }}>
@@ -664,9 +987,9 @@ export default function AttemptDetails() {
                   events.map((e, i) => {
                     runningScore += Number(e.weight || 0);
                     const scoreColor =
-                      runningScore >= 15
+                      runningScore >= 30
                         ? "var(--danger)"
-                        : runningScore >= 8
+                        : runningScore >= 18
                         ? "var(--warning)"
                         : "var(--success)";
                     const detailsSummary = formatEventDetailsSummary(e.details);

@@ -1,3 +1,4 @@
+import inspect
 from datetime import UTC, datetime, timedelta
 
 from config import Config
@@ -20,6 +21,7 @@ from services.exam_service import (
     get_exam_questions,
     grade_exam_answers,
     list_available_exams,
+    validate_submission_attachments,
 )
 from services.rate_limiter import rate_limit
 
@@ -53,6 +55,7 @@ def exam_questions(exam_id):
 
     role = (g.current_user or {}).get("role")
     attempt_id_raw = request.args.get("attempt_id")
+    attempt_id = None
 
     if role != "admin" or attempt_id_raw is not None:
         if attempt_id_raw is None or not str(attempt_id_raw).strip():
@@ -82,12 +85,19 @@ def exam_questions(exam_id):
                 "Complete identity verification before accessing exam questions.",
             )
 
-    questions = get_exam_questions(exam_id, include_answers=False)
+    q_sig = inspect.signature(get_exam_questions).parameters
+    if "attempt_id" in q_sig or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in q_sig.values()
+    ):
+        questions = get_exam_questions(exam_id, include_answers=False, attempt_id=attempt_id)
+    else:
+        questions = get_exam_questions(exam_id, include_answers=False)
     if questions is None:
         return api_error(404, "EXAM_NOT_FOUND", f"Exam '{exam_id}' not found")
 
     return jsonify({
         **meta,
+        "question_count": len(questions),
         "questions": questions,
     })
 
@@ -149,6 +159,11 @@ def save_attempt_draft_answers(attempt_id):
     answers = body.get("answers", {})
     if not isinstance(answers, dict):
         return api_error(400, "BAD_REQUEST", "answers must be a JSON object")
+
+    try:
+        validate_submission_attachments(owner["exam_id"], answers, attempt_id=attempt_id)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
 
     save_draft_answers(attempt_id, answers)
     return jsonify({"status": "SAVED", "attempt_id": attempt_id, "saved_count": len(answers)})
@@ -317,16 +332,55 @@ def end_exam():
                         flag_reason = f"{flag_reason}; {gap_msg}" if flag_reason else f"Flagged: {gap_msg}"
 
             try:
-                exam_result = grade_exam_answers(owner["exam_id"], payload.answers)
-            except LookupError:
-                exam_result = {"correct": 0, "answered": 0, "total": 0, "percentage": 0.0}
+                validate_submission_attachments(
+                    owner["exam_id"], payload.answers, attempt_id=payload.attempt_id
+                )
+            except ValueError as exc:
+                return api_error(400, "VALIDATION_ERROR", str(exc))
 
-            saved = save_submission(
-                payload.attempt_id,
-                payload.answers,
-                exam_result["correct"],
-                exam_result["total"],
-            )
+            try:
+                grade_sig = inspect.signature(grade_exam_answers).parameters
+                if "attempt_id" in grade_sig or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in grade_sig.values()
+                ):
+                    exam_result = grade_exam_answers(
+                        owner["exam_id"], payload.answers, attempt_id=payload.attempt_id
+                    )
+                else:
+                    exam_result = grade_exam_answers(owner["exam_id"], payload.answers)
+            except LookupError:
+                exam_result = {
+                    "correct": 0,
+                    "answered": 0,
+                    "total": 0,
+                    "percentage": 0.0,
+                    "earned_points": 0.0,
+                    "max_points": 0.0,
+                    "grading_status": "graded",
+                    "question_grades": {},
+                }
+
+            save_sig = inspect.signature(save_submission).parameters
+            if "question_grades" in save_sig or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in save_sig.values()
+            ):
+                saved = save_submission(
+                    payload.attempt_id,
+                    payload.answers,
+                    exam_result["correct"],
+                    exam_result["total"],
+                    question_grades=exam_result.get("question_grades", {}),
+                    earned_points=exam_result.get("earned_points"),
+                    max_points=exam_result.get("max_points"),
+                    grading_status=exam_result.get("grading_status", "graded"),
+                )
+            else:
+                saved = save_submission(
+                    payload.attempt_id,
+                    payload.answers,
+                    exam_result["correct"],
+                    exam_result["total"],
+                )
             if not saved:
                 exam_result = None
 

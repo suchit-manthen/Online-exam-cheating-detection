@@ -2,10 +2,10 @@ from collections import Counter
 
 from config import Config
 
-# Score thresholds
-WARNING_THRESHOLD = 5
-FLAG_THRESHOLD = 8
-FINAL_WARNING_THRESHOLD = 12
+# Default score thresholds (scaled for 30-pt limit; overridable via Config)
+WARNING_THRESHOLD = Config.WARNING_SCORE_THRESHOLD
+FLAG_THRESHOLD = Config.FLAG_SCORE_THRESHOLD
+FINAL_WARNING_THRESHOLD = Config.FINAL_WARNING_SCORE_THRESHOLD
 
 # Repeat-violation auto-termination rules (event_type -> count that terminates immediately)
 REPEAT_TERMINATION_RULES = {
@@ -17,27 +17,50 @@ REPEAT_TERMINATION_RULES = {
 # Server-side cumulative fullscreen exit limit (defeats client F5 refresh strike resets)
 FULLSCREEN_EXIT_STRIKE_LIMIT = 3
 
+# Soft behavioral signals (posture / gaze / brief absence) can flag an attempt for human
+# review with snapshot proof, but NEVER trigger automatic termination on their own.
+SOFT_BEHAVIORAL_EVENTS = frozenset({
+    "LOOKING_LEFT",
+    "LOOKING_RIGHT",
+    "LOOKING_DOWN",
+    "GAZE_LEFT",
+    "GAZE_RIGHT",
+    "NO_FACE",
+})
 
-def compute_warning_level(score, threshold=None):
+
+def compute_warning_level(score, threshold=None, hard_score=None):
     """Map a cumulative cheating score to a frontend warning banner level."""
     limit = threshold if threshold is not None else Config.TERMINATION_SCORE_THRESHOLD
-    if score >= limit:
+    warn_at = getattr(Config, "WARNING_SCORE_THRESHOLD", WARNING_THRESHOLD)
+    flag_at = getattr(Config, "FLAG_SCORE_THRESHOLD", FLAG_THRESHOLD)
+    final_at = getattr(Config, "FINAL_WARNING_SCORE_THRESHOLD", FINAL_WARNING_THRESHOLD)
+    effective_term_score = hard_score if hard_score is not None else score
+    if effective_term_score >= limit:
         return None
-    if FINAL_WARNING_THRESHOLD <= score < limit:
+    if score >= final_at:
         return "FINAL_WARNING"
-    if FLAG_THRESHOLD <= score < FINAL_WARNING_THRESHOLD:
+    if flag_at <= score < final_at:
         return "WARNING_YELLOW"
-    if WARNING_THRESHOLD <= score < FLAG_THRESHOLD:
+    if warn_at <= score < flag_at:
         return "WARNING"
     return None
 
 
-def check_termination_reason(score, event_counts, threshold=None):
-    """Return a human-readable termination reason if score or repeat rules are breached."""
+def check_termination_reason(score, event_counts, threshold=None, hard_score=None):
+    """Return a human-readable termination reason if hard score or repeat rules are breached."""
     limit = threshold if threshold is not None else Config.TERMINATION_SCORE_THRESHOLD
     reasons = []
 
-    for event_type, max_count in REPEAT_TERMINATION_RULES.items():
+    repeat_rules = {
+        "PHONE_DETECTED": getattr(Config, "PHONE_REPEAT_LIMIT", REPEAT_TERMINATION_RULES["PHONE_DETECTED"]),
+        "MULTIPLE_FACES": getattr(
+            Config, "MULTIPLE_FACES_REPEAT_LIMIT", REPEAT_TERMINATION_RULES["MULTIPLE_FACES"]
+        ),
+        "FULLSCREEN_TERMINATED": REPEAT_TERMINATION_RULES["FULLSCREEN_TERMINATED"],
+    }
+
+    for event_type, max_count in repeat_rules.items():
         count = event_counts.get(event_type, 0)
         if count >= max_count:
             label = event_type.replace("_", " ").title()
@@ -56,20 +79,30 @@ def check_termination_reason(score, event_counts, threshold=None):
     if event_counts.get("FACE_MISMATCH", 0) >= 1:
         reasons.append("Repeated Identity Mismatch")
 
-    if score >= limit:
-        reasons.append(f"Risk score reached limit ({score}/{limit} pts)")
+    # Soft behavioral events alone never trigger automatic score termination.
+    if hard_score is not None:
+        if hard_score >= limit:
+            reasons.append(f"Hard risk score reached limit ({hard_score}/{limit} pts)")
+    else:
+        non_zero_events = [evt for evt, cnt in (event_counts or {}).items() if cnt > 0]
+        only_soft = bool(non_zero_events) and all(evt in SOFT_BEHAVIORAL_EVENTS for evt in non_zero_events)
+        if not only_soft and score >= limit:
+            reasons.append(f"Risk score reached limit ({score}/{limit} pts)")
 
     if not reasons:
         return None
     return "Terminated: " + "; ".join(reasons)
 
 
-def compute_final_status(score, event_counts, threshold=None):
+def compute_final_status(score, event_counts, threshold=None, hard_score=None):
     """Determine final attempt status on submit/end."""
-    term_reason = check_termination_reason(score, event_counts, threshold=threshold)
+    term_reason = check_termination_reason(
+        score, event_counts, threshold=threshold, hard_score=hard_score
+    )
     if term_reason:
         return "TERMINATED", term_reason
-    if score >= FLAG_THRESHOLD:
+    flag_at = getattr(Config, "FLAG_SCORE_THRESHOLD", FLAG_THRESHOLD)
+    if score >= flag_at:
         return "FLAGGED", None
     return "COMPLETED", None
 
@@ -93,8 +126,11 @@ def summarize_attempt_reason(status, score, event_counts, threshold=None):
             return reason
         return f"Terminated due to integrity breach (score {score}/{limit} pts)"
 
+    warn_at = getattr(Config, "WARNING_SCORE_THRESHOLD", WARNING_THRESHOLD)
+    flag_at = getattr(Config, "FLAG_SCORE_THRESHOLD", FLAG_THRESHOLD)
+
     if status == "FLAGGED":
-        if score >= FLAG_THRESHOLD:
+        if score >= flag_at:
             detail = f" — {summary}" if summary else ""
             return f"Flagged: High risk score ({score}/{limit} pts){detail}"
         if summary:
@@ -102,7 +138,7 @@ def summarize_attempt_reason(status, score, event_counts, threshold=None):
         return "Flagged: Session abandoned before completion"
 
     if status == "ONGOING":
-        if score >= WARNING_THRESHOLD:
+        if score >= warn_at:
             detail = f" — {summary}" if summary else ""
             return f"In progress (Warning level, {score} pts){detail}"
         if summary:
@@ -110,7 +146,7 @@ def summarize_attempt_reason(status, score, event_counts, threshold=None):
         return "In progress — no violations so far"
 
     # COMPLETED
-    if score >= WARNING_THRESHOLD and summary:
+    if score >= warn_at and summary:
         return f"Completed with warnings ({score} pts) — {summary}"
     if summary:
         return f"Completed — minor events: {summary}"

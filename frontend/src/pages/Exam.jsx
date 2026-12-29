@@ -65,6 +65,49 @@ const FULLSCREEN_POLL_MS = 2000;
 const JWT_REFRESH_WINDOW_MS = 15 * 60 * 1000;
 const JWT_REFRESH_CHECK_MS = 60 * 1000;
 
+const QUESTION_TYPE_LABELS = {
+  mcq_single: "Single Choice",
+  mcq_multi: "Multi-Select",
+  short_answer: "Short Answer",
+  exercise_upload: "Exercise Upload",
+  coding: "Coding",
+};
+
+function isQuestionAnswered(question, answer) {
+  if (answer === undefined || answer === null) return false;
+  const qType = question?.question_type || "mcq_single";
+  if (qType === "mcq_multi") {
+    return Array.isArray(answer) && answer.length > 0;
+  }
+  if (qType === "short_answer") {
+    return typeof answer === "string" ? answer.trim().length > 0 : Boolean(answer?.text?.trim());
+  }
+  if (qType === "exercise_upload") {
+    if (typeof answer === "string") return answer.trim().length > 0;
+    return Boolean(
+      (typeof answer.notes === "string" && answer.notes.trim().length > 0) ||
+        answer.file_name ||
+        answer.data_uri
+    );
+  }
+  if (qType === "coding") {
+    return typeof answer === "string" ? answer.trim().length > 0 : Boolean(answer?.code?.trim());
+  }
+  return typeof answer === "number" && !Number.isNaN(answer);
+}
+
+function countWords(text) {
+  const trimmed = String(text || "").trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function readSessionBackup() {
   try {
     const raw = sessionStorage.getItem(SESSION_KEY);
@@ -104,6 +147,7 @@ export default function Exam() {
   const [current, setCurrent] = useState(0);
   const [answers, setAnswers] = useState(() => location.state?.draftAnswers || {});
   const [flaggedQuestions, setFlaggedQuestions] = useState({});
+  const [uploadError, setUploadError] = useState("");
 
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -129,6 +173,25 @@ export default function Exam() {
   const answersModifiedRef = useRef(false);
   const closedRef = useRef(false);
   const cameraDisconnectedLoggedRef = useRef(false);
+  const lastUiActivityRef = useRef(0);
+
+  // Track recent pointer/keyboard interaction inside the exam window so normal
+  // reading/clicking across options suppresses false off-screen eye gaze warnings.
+  useEffect(() => {
+    const markActive = () => {
+      lastUiActivityRef.current = Date.now();
+    };
+    window.addEventListener("mousemove", markActive, { passive: true });
+    window.addEventListener("mousedown", markActive, { passive: true });
+    window.addEventListener("keydown", markActive, { passive: true });
+    window.addEventListener("wheel", markActive, { passive: true });
+    return () => {
+      window.removeEventListener("mousemove", markActive);
+      window.removeEventListener("mousedown", markActive);
+      window.removeEventListener("keydown", markActive);
+      window.removeEventListener("wheel", markActive);
+    };
+  }, []);
 
   useEffect(() => {
     answersRef.current = answers;
@@ -550,9 +613,10 @@ export default function Exam() {
       if (!attemptId || closedRef.current) return;
 
       try {
+        const uiActive = Date.now() - lastUiActivityRef.current < 2500;
         const data = await apiRequest("/analyze-frame", {
           method: "POST",
-          body: { image, attempt_id: attemptId },
+          body: { image, attempt_id: attemptId, ui_active: uiActive },
           onUnauthorized: () => navigate("/", { replace: true }),
         });
 
@@ -713,8 +777,20 @@ export default function Exam() {
             <div className="result-stat-box">
               <div className="kpi-label">Score</div>
               <div className="mono" style={{ fontSize: "1.25rem", fontWeight: 700, marginTop: 4 }}>
-                {graded ? `${graded.correct} / ${graded.total} (${graded.percentage}%)` : "Recorded"}
+                {graded
+                  ? graded.grading_status === "pending_review"
+                    ? `${graded.earned_points ?? graded.correct} / ${graded.max_points ?? graded.total} pts (Pending Review)`
+                    : `${graded.correct} / ${graded.total} (${graded.percentage}%)`
+                  : "Recorded"}
               </div>
+              {graded &&
+                graded.grading_status !== "pending_review" &&
+                graded.max_points !== undefined &&
+                graded.max_points !== graded.total && (
+                  <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: 4 }}>
+                    {graded.earned_points} / {graded.max_points} pts
+                  </div>
+                )}
             </div>
             <div className="result-stat-box">
               <div className="kpi-label">Session Status</div>
@@ -723,6 +799,14 @@ export default function Exam() {
               </div>
             </div>
           </div>
+
+          {graded?.grading_status === "pending_review" && (
+            <div className="alert alert--info" style={{ marginBottom: "1rem", textAlign: "left" }}>
+              <span>
+                Some subjective or exercise responses require instructor grading. Your final score will update once reviewed.
+              </span>
+            </div>
+          )}
 
           {submissionResult?.reason && (
             <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)", margin: "0 0 1.5rem" }}>
@@ -800,9 +884,70 @@ export default function Exam() {
   }
 
   const activeQuestion = questions[current];
-  const answeredCount = Object.keys(answers).length;
+  const activeType = activeQuestion.question_type || "mcq_single";
+  const activeMeta = activeQuestion.metadata || {};
+  const activePoints = activeQuestion.points ?? 1;
+  const activeAnswered = isQuestionAnswered(activeQuestion, answers[current]);
+  const answeredCount = questions.filter((q, idx) => isQuestionAnswered(q, answers[idx])).length;
   const unansweredCount = Math.max(0, questions.length - answeredCount);
   const progressPct = Math.round((answeredCount / questions.length) * 100);
+
+  const updateCurrentAnswer = (nextVal) => {
+    answersModifiedRef.current = true;
+    setAnswers((prev) => {
+      if (nextVal === undefined || nextVal === null) {
+        const copy = { ...prev };
+        delete copy[current];
+        return copy;
+      }
+      return { ...prev, [current]: nextVal };
+    });
+  };
+
+  const handleExerciseFileChange = (e) => {
+    const file = e.target.files?.[0];
+    setUploadError("");
+    if (!file) return;
+
+    const maxMb = Number(activeMeta.max_file_mb || 5);
+    const maxBytes = maxMb * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setUploadError(`File exceeds the ${maxMb} MB maximum size limit.`);
+      e.target.value = "";
+      return;
+    }
+
+    const allowedExts = Array.isArray(activeMeta.allowed_extensions)
+      ? activeMeta.allowed_extensions.map((ext) => String(ext).toLowerCase())
+      : [];
+    if (allowedExts.length > 0) {
+      const lowerName = file.name.toLowerCase();
+      if (!allowedExts.some((ext) => lowerName.endsWith(ext))) {
+        setUploadError(`Allowed file extensions: ${allowedExts.join(", ")}`);
+        e.target.value = "";
+        return;
+      }
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const currentAns =
+        answersRef.current[current] && typeof answersRef.current[current] === "object"
+          ? answersRef.current[current]
+          : {};
+      updateCurrentAnswer({
+        ...currentAns,
+        file_name: file.name,
+        file_type: file.type || "application/octet-stream",
+        file_size: file.size,
+        data_uri: typeof reader.result === "string" ? reader.result : "",
+      });
+    };
+    reader.onerror = () => {
+      setUploadError("Failed to read selected file.");
+    };
+    reader.readAsDataURL(file);
+  };
 
   return (
     <div className="page-shell">
@@ -932,11 +1077,19 @@ export default function Exam() {
           {/* LEFT: QUESTION WORKSPACE */}
           <section className="card question-card" aria-label={`Question ${current + 1} of ${questions.length}`}>
             <div className="question-meta">
-              <div style={{ display: "flex", alignItems: "center", gap: "0.625rem" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
                 <span className="badge badge--ongoing mono">
                   Question {current + 1} / {questions.length}
                 </span>
-                {answers[current] !== undefined && (
+                {activeType !== "mcq_single" && (
+                  <span className="badge badge--neutral">
+                    {QUESTION_TYPE_LABELS[activeType] || activeType}
+                  </span>
+                )}
+                {activePoints > 1 && (
+                  <span className="badge badge--neutral mono">{activePoints} pts</span>
+                )}
+                {activeAnswered && (
                   <span className="badge badge--completed">Answered</span>
                 )}
               </div>
@@ -953,44 +1106,243 @@ export default function Exam() {
               </button>
             </div>
 
-            <fieldset className="options-fieldset">
-              <legend className="question-prompt">{activeQuestion.question}</legend>
+            {activeType === "mcq_multi" ? (
+              <fieldset className="options-fieldset">
+                <legend className="question-prompt">{activeQuestion.question}</legend>
+                <p style={{ margin: "0 0 0.75rem", fontSize: "0.8125rem", color: "var(--text-muted)" }}>
+                  Select all that apply.
+                </p>
 
-              {activeQuestion.options.map((opt, idx) => {
-                const isSelected = answers[current] === idx;
-                const inputId = `q-${current}-opt-${idx}`;
-                return (
-                  <label
-                    key={idx}
-                    htmlFor={inputId}
-                    className={`option-label ${isSelected ? "option-label--selected" : ""}`}
-                  >
-                    <input
-                      id={inputId}
-                      type="radio"
-                      name={`question-${current}`}
-                      value={idx}
-                      checked={isSelected}
-                      onChange={() => {
-                        answersModifiedRef.current = true;
-                        setAnswers((prev) => ({ ...prev, [current]: idx }));
-                      }}
-                      className="visually-hidden"
-                    />
-                    <span className="option-key" aria-hidden="true">
-                      {String.fromCharCode(65 + idx)}
-                    </span>
-                    <span style={{ fontSize: "0.9375rem", color: "var(--text-primary)" }}>{opt}</span>
+                {(activeQuestion.options || []).map((opt, idx) => {
+                  const selectedList = Array.isArray(answers[current]) ? answers[current] : [];
+                  const isSelected = selectedList.includes(idx);
+                  const inputId = `q-${current}-opt-${idx}`;
+                  return (
+                    <label
+                      key={idx}
+                      htmlFor={inputId}
+                      className={`option-label ${isSelected ? "option-label--selected" : ""}`}
+                    >
+                      <input
+                        id={inputId}
+                        type="checkbox"
+                        name={`question-${current}`}
+                        value={idx}
+                        checked={isSelected}
+                        onChange={() => {
+                          const next = isSelected
+                            ? selectedList.filter((i) => i !== idx)
+                            : [...selectedList, idx].sort((a, b) => a - b);
+                          updateCurrentAnswer(next.length > 0 ? next : undefined);
+                        }}
+                        style={{ marginRight: "0.5rem" }}
+                      />
+                      <span className="option-key" aria-hidden="true">
+                        {String.fromCharCode(65 + idx)}
+                      </span>
+                      <span style={{ fontSize: "0.9375rem", color: "var(--text-primary)" }}>{opt}</span>
+                    </label>
+                  );
+                })}
+              </fieldset>
+            ) : activeType === "short_answer" ? (
+              <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                <label htmlFor={`short-answer-${current}`} className="question-prompt" style={{ display: "block", marginBottom: "0.75rem" }}>
+                  {activeQuestion.question}
+                </label>
+                <textarea
+                  id={`short-answer-${current}`}
+                  className="form-textarea"
+                  rows={6}
+                  maxLength={Number(activeMeta.max_length || 2000)}
+                  placeholder="Type your response here..."
+                  value={typeof answers[current] === "string" ? answers[current] : ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    updateCurrentAnswer(val === "" ? undefined : val);
+                  }}
+                />
+                <div
+                  className="mono"
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: "0.75rem",
+                    color: "var(--text-muted)",
+                    marginTop: "0.4rem",
+                  }}
+                >
+                  <span>{countWords(answers[current])} words</span>
+                  <span>
+                    {String(answers[current] || "").length} / {Number(activeMeta.max_length || 2000)} chars
+                  </span>
+                </div>
+              </div>
+            ) : activeType === "exercise_upload" ? (
+              <div style={{ display: "grid", gap: "0.875rem" }}>
+                <div className="question-prompt">{activeQuestion.question}</div>
+                {activeMeta.instructions && (
+                  <div className="alert alert--info" style={{ marginBottom: 0 }}>
+                    <span>{activeMeta.instructions}</span>
+                  </div>
+                )}
+
+                <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                  <label htmlFor={`exercise-notes-${current}`} className="form-label">
+                    Solution Notes / Explanation
                   </label>
-                );
-              })}
-            </fieldset>
+                  <textarea
+                    id={`exercise-notes-${current}`}
+                    className="form-textarea"
+                    rows={4}
+                    placeholder="Summarize your approach or paste text notes..."
+                    value={
+                      answers[current] && typeof answers[current] === "object"
+                        ? answers[current].notes || ""
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const prevObj =
+                        answers[current] && typeof answers[current] === "object"
+                          ? answers[current]
+                          : {};
+                      const nextNotes = e.target.value;
+                      if (!nextNotes && !prevObj.file_name) {
+                        updateCurrentAnswer(undefined);
+                      } else {
+                        updateCurrentAnswer({ ...prevObj, notes: nextNotes });
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                  <label htmlFor={`exercise-file-${current}`} className="form-label">
+                    Attach Exercise File (max {Number(activeMeta.max_file_mb || 5)} MB
+                    {Array.isArray(activeMeta.allowed_extensions) &&
+                    activeMeta.allowed_extensions.length > 0
+                      ? ` • ${activeMeta.allowed_extensions.join(", ")}`
+                      : ""}
+                    )
+                  </label>
+                  <input
+                    id={`exercise-file-${current}`}
+                    type="file"
+                    className="form-input"
+                    accept={
+                      Array.isArray(activeMeta.allowed_extensions) &&
+                      activeMeta.allowed_extensions.length > 0
+                        ? activeMeta.allowed_extensions.join(",")
+                        : undefined
+                    }
+                    onChange={handleExerciseFileChange}
+                  />
+                  {uploadError && (
+                    <p role="alert" style={{ color: "var(--danger)", fontSize: "0.8125rem", margin: "0.35rem 0 0" }}>
+                      {uploadError}
+                    </p>
+                  )}
+                  {answers[current]?.file_name && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "0.5rem",
+                        marginTop: "0.5rem",
+                        padding: "0.5rem 0.75rem",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      <span className="mono" style={{ fontSize: "0.8125rem" }}>
+                        {answers[current].file_name} ({formatBytes(answers[current].file_size)})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        onClick={() => {
+                          const prevObj =
+                            answers[current] && typeof answers[current] === "object"
+                              ? { ...answers[current] }
+                              : {};
+                          delete prevObj.file_name;
+                          delete prevObj.file_type;
+                          delete prevObj.file_size;
+                          delete prevObj.data_uri;
+                          updateCurrentAnswer(
+                            prevObj.notes && prevObj.notes.trim() ? prevObj : undefined
+                          );
+                        }}
+                      >
+                        Remove file
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : activeType === "coding" ? (
+              <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                <label htmlFor={`coding-answer-${current}`} className="question-prompt" style={{ display: "block", marginBottom: "0.75rem" }}>
+                  {activeQuestion.question}
+                </label>
+                <textarea
+                  id={`coding-answer-${current}`}
+                  className="form-textarea mono"
+                  rows={8}
+                  placeholder={activeMeta.starter_code || "// Write your solution here..."}
+                  value={
+                    typeof answers[current] === "string"
+                      ? answers[current]
+                      : answers[current]?.code || activeMeta.starter_code || ""
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    updateCurrentAnswer(val ? { code: val, language: activeMeta.language || "python" } : undefined);
+                  }}
+                />
+              </div>
+            ) : (
+              <fieldset className="options-fieldset">
+                <legend className="question-prompt">{activeQuestion.question}</legend>
+
+                {(activeQuestion.options || []).map((opt, idx) => {
+                  const isSelected = answers[current] === idx;
+                  const inputId = `q-${current}-opt-${idx}`;
+                  return (
+                    <label
+                      key={idx}
+                      htmlFor={inputId}
+                      className={`option-label ${isSelected ? "option-label--selected" : ""}`}
+                    >
+                      <input
+                        id={inputId}
+                        type="radio"
+                        name={`question-${current}`}
+                        value={idx}
+                        checked={isSelected}
+                        onChange={() => updateCurrentAnswer(idx)}
+                        className="visually-hidden"
+                      />
+                      <span className="option-key" aria-hidden="true">
+                        {String.fromCharCode(65 + idx)}
+                      </span>
+                      <span style={{ fontSize: "0.9375rem", color: "var(--text-primary)" }}>{opt}</span>
+                    </label>
+                  );
+                })}
+              </fieldset>
+            )}
 
             <div className="question-footer">
               <button
                 type="button"
                 className="btn btn--secondary"
-                onClick={() => setCurrent((c) => Math.max(0, c - 1))}
+                onClick={() => {
+                  setUploadError("");
+                  setCurrent((c) => Math.max(0, c - 1));
+                }}
                 disabled={current === 0}
               >
                 <ChevronLeftIcon size={16} />
@@ -1001,7 +1353,10 @@ export default function Exam() {
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() => setCurrent((c) => Math.min(questions.length - 1, c + 1))}
+                  onClick={() => {
+                    setUploadError("");
+                    setCurrent((c) => Math.min(questions.length - 1, c + 1));
+                  }}
                 >
                   <span>Next Question</span>
                   <ChevronRightIcon size={16} />
@@ -1034,9 +1389,9 @@ export default function Exam() {
               </div>
 
               <div className="palette-grid">
-                {questions.map((_, idx) => {
+                {questions.map((q, idx) => {
                   const isCurrent = current === idx;
-                  const isAnswered = answers[idx] !== undefined;
+                  const isAnswered = isQuestionAnswered(q, answers[idx]);
                   const isFlagged = Boolean(flaggedQuestions[idx]);
                   const btnClass = isCurrent
                     ? "palette-btn palette-btn--current"
@@ -1050,7 +1405,10 @@ export default function Exam() {
                       className={btnClass}
                       aria-label={`Question ${idx + 1}${isAnswered ? ", answered" : ""}${isFlagged ? ", flagged" : ""}`}
                       aria-current={isCurrent ? "step" : undefined}
-                      onClick={() => setCurrent(idx)}
+                      onClick={() => {
+                        setUploadError("");
+                        setCurrent(idx);
+                      }}
                     >
                       {idx + 1}
                       {isFlagged && <span className="palette-flag-dot" aria-hidden="true" />}

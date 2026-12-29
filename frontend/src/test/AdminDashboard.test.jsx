@@ -180,4 +180,76 @@ describe("AdminDashboard", () => {
     expect(updatedPayload.title).toBe("Reactivated Quiz");
     expect(updatedPayload.is_active).toBe(true);
   });
+
+  it("supports multi-type exam creation with pool_size and pending grading queue filter", async () => {
+    let createdPayload = null;
+    const requestedUrls = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, opts) => {
+      const target = String(url);
+      const method = (opts?.method || "GET").toUpperCase();
+      requestedUrls.push(target);
+
+      if (target.includes("/admin/grading/pending")) {
+        return jsonResponse({ pending: [{ attempt_id: 12 }], total: 1 });
+      }
+      if (target.includes("/admin/attempts")) {
+        const row = {
+          ...makeAttemptRow(12),
+          submission: {
+            score: 1,
+            total_questions: 2,
+            earned_points: 2,
+            max_points: 7,
+            percentage: 28.6,
+            grading_status: "pending_review",
+          },
+        };
+        return jsonResponse([row], 200, { "X-Total-Count": "1" });
+      }
+      if (target.endsWith("/admin/exams") && method === "GET") {
+        return jsonResponse({ exams: [] });
+      }
+      if (target.endsWith("/admin/exams") && method === "POST") {
+        createdPayload = JSON.parse(opts.body);
+        return jsonResponse({ exam: { ...createdPayload, question_count: createdPayload.questions.length } }, 201);
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <MemoryRouter>
+        <AdminDashboard />
+      </MemoryRouter>
+    );
+
+    // Pending grading badge & filter
+    expect(await screen.findByText(/pending grading/i, { selector: "span.badge" })).toBeInTheDocument();
+    const pendingFilterBtn = screen.getByRole("button", { name: /pending grading/i });
+    fireEvent.click(pendingFilterBtn);
+    await waitFor(() => {
+      expect(requestedUrls.some((u) => u.includes("grading_status=pending_review"))).toBe(true);
+    });
+
+    // Switch to Exam Management and build a mixed-type exam with pool_size
+    fireEvent.click(screen.getByRole("tab", { name: /exam management/i }));
+    fireEvent.change(screen.getByLabelText(/^exam id$/i), { target: { value: "mixed_builder_exam" } });
+    fireEvent.change(screen.getByLabelText(/^exam title$/i), { target: { value: "Mixed Builder Exam" } });
+    fireEvent.change(screen.getByLabelText(/question pool size/i), { target: { value: "1" } });
+
+    fireEvent.change(screen.getByLabelText("Question 1 Type"), { target: { value: "short_answer" } });
+    fireEvent.change(screen.getByLabelText("Question 1 Points"), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText(/question 1 prompt/i), {
+      target: { value: "Describe ACID properties." },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save exam$/i }));
+
+    await waitFor(() => {
+      expect(createdPayload).not.toBeNull();
+    });
+    expect(createdPayload.pool_size).toBe(1);
+    expect(createdPayload.questions[0].question_type).toBe("short_answer");
+    expect(createdPayload.questions[0].points).toBe(5);
+  });
 });

@@ -365,4 +365,129 @@ describe("Exam", () => {
     });
     expect(sessionStorage.getItem("secureexam_active_session")).toBeNull();
   });
+
+  it("renders mcq_multi, short_answer, and exercise_upload inputs and submits pending_review result", async () => {
+    let submittedAnswers = null;
+    mockQuestionsFetch({
+      handler: async (target, opts) => {
+        if (target.includes("/questions")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({
+              exam_id: "mixed_exam",
+              title: "Mixed Assessment",
+              duration_seconds: 900,
+              question_count: 3,
+              questions: [
+                {
+                  id: 1,
+                  question: "Select all primary colors",
+                  question_type: "mcq_multi",
+                  points: 2,
+                  options: ["Red", "Green", "Blue"],
+                  metadata: {},
+                },
+                {
+                  id: 2,
+                  question: "Explain statelessness",
+                  question_type: "short_answer",
+                  points: 5,
+                  options: [],
+                  metadata: { max_length: 500 },
+                },
+                {
+                  id: 3,
+                  question: "Submit your architecture notes",
+                  question_type: "exercise_upload",
+                  points: 5,
+                  options: [],
+                  metadata: { instructions: "Attach TXT or write notes", allowed_extensions: [".txt"], max_file_mb: 1 },
+                },
+              ],
+            }),
+          };
+        }
+        if (target.includes("/end-exam") && opts?.method === "POST") {
+          submittedAnswers = JSON.parse(opts.body).answers;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({
+              status: "COMPLETED",
+              reason: "Clean session",
+              exam_result: {
+                correct: 1,
+                total: 3,
+                percentage: 16.7,
+                earned_points: 2,
+                max_points: 12,
+                grading_status: "pending_review",
+              },
+            }),
+          };
+        }
+        return null;
+      },
+    });
+
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      value: document.documentElement,
+    });
+
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/exam", state: { attemptId: 77, examId: "mixed_exam" } }]}>
+        <Routes>
+          <Route path="/exam" element={<Exam />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // Q1: mcq_multi checkboxes
+    expect(await screen.findByText("Select all primary colors")).toBeInTheDocument();
+    const redBox = screen.getByRole("checkbox", { name: /red/i });
+    const blueBox = screen.getByRole("checkbox", { name: /blue/i });
+    fireEvent.click(redBox);
+    fireEvent.click(blueBox);
+    expect(redBox).toBeChecked();
+    expect(blueBox).toBeChecked();
+
+    // Q2: short_answer textarea + word/char count
+    fireEvent.click(screen.getByRole("button", { name: /next question/i }));
+    expect(await screen.findByText("Explain statelessness")).toBeInTheDocument();
+    const shortInput = screen.getByLabelText("Explain statelessness");
+    fireEvent.change(shortInput, { target: { value: "Requests carry full context" } });
+    expect(screen.getByText(/4 words/i)).toBeInTheDocument();
+    expect(screen.getByText(/27 \/ 500 chars/i)).toBeInTheDocument();
+
+    // Q3: exercise_upload notes + disallowed extension warning
+    fireEvent.click(screen.getByRole("button", { name: /next question/i }));
+    expect(await screen.findByText("Submit your architecture notes")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/solution notes/i), {
+      target: { value: "Diagram attached separately" },
+    });
+
+    const fileInput = screen.getByLabelText(/attach exercise file/i);
+    const badFile = new File(["binary"], "bad.exe", { type: "application/octet-stream" });
+    fireEvent.change(fileInput, { target: { files: [badFile] } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/allowed file extensions/i);
+
+    const mainSection = screen.getByLabelText("Question 3 of 3");
+    fireEvent.click(within(mainSection).getByRole("button", { name: /^submit exam$/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: /^submit exam$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/exam submitted/i)).toBeInTheDocument();
+      expect(screen.getByText(/2 \/ 12 pts \(Pending Review\)/i)).toBeInTheDocument();
+    });
+    expect(submittedAnswers).toEqual({
+      0: [0, 2],
+      1: "Requests carry full context",
+      2: { notes: "Diagram attached separately" },
+    });
+  });
 });

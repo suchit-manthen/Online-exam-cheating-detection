@@ -6,8 +6,10 @@ from db.attempts import (
     auto_flag_abandoned_attempts,
     count_ongoing_attempts_for_exam,
     get_attempt_details,
+    grade_submission_manual,
     list_attempt_events,
     list_attempts_paginated,
+    list_pending_grading,
     review_attempt,
 )
 from flask import Blueprint, Response, g, jsonify, request
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
 
 _VALID_STATUS_FILTERS = frozenset({"ONGOING", "COMPLETED", "FLAGGED", "TERMINATED"})
+_VALID_GRADING_STATUS_FILTERS = frozenset({"graded", "pending_review"})
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
@@ -80,12 +83,27 @@ def admin_attempts():
             return api_error(400, "BAD_REQUEST", f"Invalid status filter: {status_raw}")
         status = status_raw
 
-    items, total = list_attempts_paginated(
-        limit=limit,
-        offset=offset,
-        status=status,
-        search=search,
-    )
+    grading_status_raw = (request.args.get("grading_status") or "").strip().lower()
+    grading_status = None
+    if grading_status_raw and grading_status_raw != "all":
+        if grading_status_raw not in _VALID_GRADING_STATUS_FILTERS:
+            return api_error(
+                400,
+                "BAD_REQUEST",
+                f"Invalid grading_status filter: {grading_status_raw}",
+            )
+        grading_status = grading_status_raw
+
+    kwargs = {
+        "limit": limit,
+        "offset": offset,
+        "status": status,
+        "search": search,
+    }
+    if grading_status is not None:
+        kwargs["grading_status"] = grading_status
+
+    items, total = list_attempts_paginated(**kwargs)
     resp = jsonify(items)
     resp.headers["X-Total-Count"] = str(total)
     return resp
@@ -205,6 +223,38 @@ def admin_review_attempt(attempt_id):
     return jsonify(updated)
 
 
+@admin_bp.route("/grading/pending", methods=["GET"])
+@require_auth
+@require_role("admin")
+def admin_pending_grading():
+    items = list_pending_grading()
+    return jsonify({"pending": items, "total": len(items)})
+
+
+@admin_bp.route("/attempts/<int:attempt_id>/grade", methods=["POST"])
+@require_auth
+@require_role("admin")
+def admin_grade_attempt(attempt_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return api_error(400, "VALIDATION_ERROR", "Request body must be a JSON object")
+
+    grades = body.get("grades")
+    if grades is None:
+        grades = body.get("question_grades")
+
+    grader_email = (g.current_user or {}).get("email") or "admin"
+    try:
+        updated = grade_submission_manual(attempt_id, grades, grader_email)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    if updated is None:
+        return api_error(404, "NOT_FOUND", "Submission not found for this attempt")
+
+    return jsonify(updated)
+
+
 @admin_bp.route("/exams", methods=["GET"])
 @require_auth
 @require_role("admin")
@@ -249,6 +299,8 @@ def admin_create_exam():
             description=body.get("description", ""),
             duration_seconds=body.get("duration_seconds", 1800),
             questions=body.get("questions"),
+            pool_size=body.get("pool_size"),
+            shuffle_options=bool(body.get("shuffle_options", False)),
         )
     except ExamAlreadyExistsError as exc:
         return api_error(409, "EXAM_ALREADY_EXISTS", str(exc))
@@ -290,6 +342,8 @@ def admin_update_exam(exam_id):
             duration_seconds=body.get("duration_seconds", 1800),
             questions=body.get("questions"),
             is_active=body.get("is_active"),
+            pool_size=body.get("pool_size"),
+            shuffle_options=bool(body.get("shuffle_options", False)),
         )
     except ValueError as exc:
         return api_error(400, "VALIDATION_ERROR", str(exc))

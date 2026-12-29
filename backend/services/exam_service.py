@@ -4,8 +4,11 @@ Reads from PostgreSQL (`exams` + `questions`) with a short TTL cache,
 and falls back to the built-in default catalog if the DB is unavailable.
 Correct answers stay strictly on the backend and are never exposed to clients.
 """
+import copy
+import hashlib
 import json
 import logging
+import random
 import re
 import time
 from threading import Lock
@@ -17,6 +20,12 @@ from db.connection import db_cursor
 logger = logging.getLogger(__name__)
 
 EXAM_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+VALID_QUESTION_TYPES = frozenset(
+    {"mcq_single", "mcq_multi", "short_answer", "coding", "exercise_upload"}
+)
+SECRET_METADATA_KEYS = frozenset({"correct_indices", "expected_keywords"})
+DEFAULT_MAX_FILE_MB = 5.0
+MAX_ALLOWED_FILE_MB = 10.0
 
 
 class ExamAlreadyExistsError(Exception):
@@ -154,11 +163,18 @@ def seed_default_exams():
         for exam in EXAMS.values():
             cur.execute(
                 """
-                INSERT INTO exams (id, title, description, duration_seconds, is_active)
-                VALUES (%s, %s, %s, %s, TRUE)
+                INSERT INTO exams (id, title, description, duration_seconds, is_active, pool_size, shuffle_options)
+                VALUES (%s, %s, %s, %s, TRUE, %s, %s)
                 ON CONFLICT (id) DO NOTHING
                 """,
-                (exam["exam_id"], exam["title"], exam["description"], int(exam["duration_seconds"])),
+                (
+                    exam["exam_id"],
+                    exam["title"],
+                    exam["description"],
+                    int(exam["duration_seconds"]),
+                    exam.get("pool_size"),
+                    bool(exam.get("shuffle_options", False)),
+                ),
             )
             cur.execute("SELECT id FROM exams WHERE id = %s FOR UPDATE", (exam["exam_id"],))
             cur.execute("SELECT COUNT(*) FROM questions WHERE exam_id = %s", (exam["exam_id"],))
@@ -166,12 +182,47 @@ def seed_default_exams():
                 for q in exam["questions"]:
                     cur.execute(
                         """
-                        INSERT INTO questions (exam_id, prompt, options, correct_index)
-                        VALUES (%s, %s, %s, %s)
+                        INSERT INTO questions (exam_id, prompt, options, correct_index, question_type, points, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                         """,
-                        (exam["exam_id"], q["question"], json.dumps(q["options"]), int(q["correct_index"])),
+                        (
+                            exam["exam_id"],
+                            q["question"],
+                            json.dumps(q.get("options", [])),
+                            q.get("correct_index"),
+                            q.get("question_type", "mcq_single"),
+                            int(q.get("points", 1)),
+                            json.dumps(q.get("metadata", {})),
+                        ),
                     )
     invalidate_exam_cache()
+
+
+def _normalize_question_record(raw_q):
+    q_type = str(raw_q.get("question_type") or "mcq_single")
+    points = int(raw_q.get("points") if raw_q.get("points") is not None else 1)
+    options = raw_q.get("options")
+    if isinstance(options, str):
+        options = json.loads(options)
+    if not isinstance(options, list):
+        options = []
+    metadata = raw_q.get("metadata")
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    normalized = {
+        "id": raw_q.get("id"),
+        "question": raw_q.get("question") or raw_q.get("prompt") or "",
+        "question_type": q_type,
+        "points": points,
+        "options": list(options),
+        "metadata": copy.deepcopy(metadata),
+    }
+    if raw_q.get("correct_index") is not None:
+        normalized["correct_index"] = int(raw_q["correct_index"])
+    return normalized
 
 
 def _load_exam_from_db(exam_id):
@@ -185,7 +236,7 @@ def _load_exam_from_db(exam_id):
         with db_cursor() as cur:
             cur.execute(
                 """
-                SELECT id, title, description, duration_seconds, is_active
+                SELECT id, title, description, duration_seconds, is_active, pool_size, shuffle_options
                 FROM exams
                 WHERE id = %s
                 """,
@@ -197,7 +248,7 @@ def _load_exam_from_db(exam_id):
 
             cur.execute(
                 """
-                SELECT id, prompt, options, correct_index
+                SELECT id, prompt, options, correct_index, question_type, points, metadata
                 FROM questions
                 WHERE exam_id = %s
                 ORDER BY id
@@ -207,13 +258,19 @@ def _load_exam_from_db(exam_id):
             q_rows = cur.fetchall()
             questions = []
             for qr in q_rows:
-                opts = qr[2] if isinstance(qr[2], list) else json.loads(qr[2])
-                questions.append({
-                    "id": qr[0],
-                    "question": qr[1],
-                    "options": opts,
-                    "correct_index": int(qr[3]),
-                })
+                opts = qr[2] if isinstance(qr[2], list) else (json.loads(qr[2]) if qr[2] else [])
+                meta = qr[6] if isinstance(qr[6], dict) else (json.loads(qr[6]) if qr[6] else {})
+                questions.append(
+                    _normalize_question_record({
+                        "id": qr[0],
+                        "question": qr[1],
+                        "options": opts,
+                        "correct_index": qr[3],
+                        "question_type": qr[4] or "mcq_single",
+                        "points": qr[5] if qr[5] is not None else 1,
+                        "metadata": meta,
+                    })
+                )
 
             exam = {
                 "exam_id": row[0],
@@ -221,6 +278,8 @@ def _load_exam_from_db(exam_id):
                 "description": row[2],
                 "duration_seconds": int(row[3]),
                 "is_active": bool(row[4]),
+                "pool_size": int(row[5]) if row[5] is not None else None,
+                "shuffle_options": bool(row[6]),
                 "questions": questions,
             }
             with _cache_lock:
@@ -245,7 +304,7 @@ def list_available_exams(include_inactive=False):
             cur.execute(
                 f"""
                 SELECT e.id, e.title, e.description, e.duration_seconds, e.is_active,
-                       COUNT(q.id) AS question_count
+                       e.pool_size, e.shuffle_options, COUNT(q.id) AS question_count
                 FROM exams e
                 LEFT JOIN questions q ON q.exam_id = e.id
                 {where}
@@ -267,7 +326,9 @@ def list_available_exams(include_inactive=False):
                         "description": r[2],
                         "duration_seconds": int(r[3]),
                         "is_active": bool(r[4]),
-                        "question_count": int(r[5]),
+                        "pool_size": int(r[5]) if r[5] is not None else None,
+                        "shuffle_options": bool(r[6]),
+                        "question_count": int(r[7]),
                     }
                     for r in rows
                 ]
@@ -285,6 +346,8 @@ def list_available_exams(include_inactive=False):
             "description": exam["description"],
             "duration_seconds": exam["duration_seconds"],
             "is_active": bool(exam.get("is_active", True)),
+            "pool_size": exam.get("pool_size"),
+            "shuffle_options": bool(exam.get("shuffle_options", False)),
             "question_count": len(exam["questions"]),
         }
         for exam in EXAMS.values()
@@ -313,27 +376,87 @@ def get_exam_metadata(exam_id):
     exam = _resolve_exam(exam_id)
     if exam is None:
         return None
+    total_q = len(exam["questions"])
+    pool_size = exam.get("pool_size")
+    effective_count = (
+        int(pool_size) if pool_size is not None and 0 < int(pool_size) < total_q else total_q
+    )
     return {
         "exam_id": exam["exam_id"],
         "title": exam["title"],
         "description": exam["description"],
         "duration_seconds": exam["duration_seconds"],
         "is_active": bool(exam.get("is_active", True)),
-        "question_count": len(exam["questions"]),
+        "pool_size": pool_size,
+        "shuffle_options": bool(exam.get("shuffle_options", False)),
+        "total_question_count": total_q,
+        "question_count": effective_count,
     }
 
 
-def get_exam_questions(exam_id, include_answers=False):
+def _strip_answer_keys(question):
+    cleaned = {k: v for k, v in question.items() if k != "correct_index"}
+    meta = copy.deepcopy(cleaned.get("metadata") or {})
+    for secret_key in SECRET_METADATA_KEYS:
+        meta.pop(secret_key, None)
+    if isinstance(meta.get("test_cases"), list):
+        meta["test_cases"] = [
+            tc
+            for tc in meta["test_cases"]
+            if isinstance(tc, dict) and not tc.get("is_hidden") and not tc.get("hidden")
+        ]
+    cleaned["metadata"] = meta
+    return cleaned
+
+
+def _apply_attempt_selection(exam, raw_questions, attempt_id=None):
+    questions = [_normalize_question_record(q) for q in raw_questions]
+
+    pool_size = exam.get("pool_size")
+    if attempt_id is not None and pool_size is not None:
+        pool_n = int(pool_size)
+        if 0 < pool_n < len(questions):
+            seed_bytes = hashlib.sha256(
+                f"pool:{exam['exam_id']}:{attempt_id}".encode("utf-8")
+            ).digest()
+            rng = random.Random(seed_bytes)
+            picked_indices = rng.sample(range(len(questions)), pool_n)
+            questions = [questions[i] for i in picked_indices]
+
+    if attempt_id is not None and exam.get("shuffle_options"):
+        for q in questions:
+            q_type = q.get("question_type", "mcq_single")
+            opts = q.get("options") or []
+            if q_type in ("mcq_single", "mcq_multi") and len(opts) >= 2:
+                opt_seed = hashlib.sha256(
+                    f"opts:{exam['exam_id']}:{attempt_id}:{q.get('id')}".encode("utf-8")
+                ).digest()
+                opt_rng = random.Random(opt_seed)
+                perm = list(range(len(opts)))
+                opt_rng.shuffle(perm)
+                inv = {old_i: new_i for new_i, old_i in enumerate(perm)}
+                q["options"] = [opts[i] for i in perm]
+                if q_type == "mcq_single" and q.get("correct_index") is not None:
+                    old_idx = int(q["correct_index"])
+                    if old_idx in inv:
+                        q["correct_index"] = inv[old_idx]
+                elif q_type == "mcq_multi":
+                    old_indices = (q.get("metadata") or {}).get("correct_indices") or []
+                    q["metadata"]["correct_indices"] = sorted(
+                        inv[int(i)] for i in old_indices if int(i) in inv
+                    )
+
+    return questions
+
+
+def get_exam_questions(exam_id, include_answers=False, attempt_id=None):
     exam = _resolve_exam(exam_id)
     if exam is None:
         return None
-    questions = exam["questions"]
+    selected = _apply_attempt_selection(exam, exam["questions"], attempt_id=attempt_id)
     if include_answers:
-        return [dict(q) for q in questions]
-    return [
-        {k: v for k, v in q.items() if k != "correct_index"}
-        for q in questions
-    ]
+        return selected
+    return [_strip_answer_keys(q) for q in selected]
 
 
 def get_exam_detail(exam_id, include_answers=True):
@@ -347,12 +470,32 @@ def get_exam_detail(exam_id, include_answers=True):
         "description": exam["description"],
         "duration_seconds": exam["duration_seconds"],
         "is_active": bool(exam.get("is_active", True)),
+        "pool_size": exam.get("pool_size"),
+        "shuffle_options": bool(exam.get("shuffle_options", False)),
         "question_count": len(questions),
         "questions": questions,
     }
 
 
-def _validate_exam_payload(exam_id, title, description, duration_seconds, questions):
+def _is_int_like(value):
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        int(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_exam_payload(
+    exam_id,
+    title,
+    description,
+    duration_seconds,
+    questions,
+    pool_size=None,
+    shuffle_options=False,
+):
     cleaned_id = validate_exam_id(exam_id)
     cleaned_title = str(title or "").strip()
     if not cleaned_title:
@@ -369,60 +512,257 @@ def _validate_exam_payload(exam_id, title, description, duration_seconds, questi
     if duration < 60 or duration > 14400:
         raise ValueError("duration_seconds must be between 60 and 14400")
 
+    cleaned_pool_size = None
+    if pool_size is not None and str(pool_size).strip() != "":
+        if isinstance(pool_size, bool):
+            raise ValueError("pool_size must be a positive integer")
+        try:
+            cleaned_pool_size = int(pool_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("pool_size must be a positive integer") from exc
+        if cleaned_pool_size < 1:
+            raise ValueError("pool_size must be at least 1")
+
+    cleaned_shuffle = bool(shuffle_options)
+
     q_list = questions if isinstance(questions, list) else []
     normalized_questions = []
     for idx, q in enumerate(q_list):
         if not isinstance(q, dict):
             raise ValueError(f"Question {idx + 1} must be an object")  # noqa: TRY004
+
         prompt = str(q.get("question") or q.get("prompt") or "").strip()
-        options = q.get("options")
-        correct_idx = q.get("correct_index")
         if not prompt:
             raise ValueError(f"Question {idx + 1} prompt is required")
-        if not isinstance(options, list) or len(options) < 2:
-            raise ValueError(f"Question {idx + 1} must have at least 2 options")
-        cleaned_opts = [str(o).strip() for o in options]
-        if any(not opt for opt in cleaned_opts):
-            raise ValueError(f"Question {idx + 1} options must be non-empty")
-        if isinstance(correct_idx, bool):
-            raise ValueError(f"Question {idx + 1} correct_index must be an integer")  # noqa: TRY004
+
+        q_type = str(q.get("question_type") or "mcq_single").strip()
+        if q_type not in VALID_QUESTION_TYPES:
+            raise ValueError(
+                f"Question {idx + 1} has invalid question_type '{q_type}'"
+            )
+
+        raw_points = q.get("points", 1)
+        if raw_points is None:
+            raw_points = 1
+        if isinstance(raw_points, bool):
+            raise ValueError(f"Question {idx + 1} points must be an integer")  # noqa: TRY004
         try:
-            c_idx = int(correct_idx)
+            points = int(raw_points)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Question {idx + 1} correct_index must be an integer") from exc
-        if c_idx < 0 or c_idx >= len(cleaned_opts):
-            raise ValueError(f"Question {idx + 1} correct_index is out of bounds")
-        normalized_questions.append((prompt, cleaned_opts, c_idx))
+            raise ValueError(f"Question {idx + 1} points must be an integer") from exc
+        if points < 1 or points > 1000:
+            raise ValueError(f"Question {idx + 1} points must be between 1 and 1000")
+
+        raw_meta = q.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, dict):
+            raise ValueError(f"Question {idx + 1} metadata must be an object")
+        meta = copy.deepcopy(raw_meta) if isinstance(raw_meta, dict) else {}
+
+        if q_type == "mcq_single":
+            options = q.get("options")
+            correct_idx = q.get("correct_index")
+            if not isinstance(options, list) or len(options) < 2:
+                raise ValueError(f"Question {idx + 1} must have at least 2 options")
+            cleaned_opts = [str(o).strip() for o in options]
+            if any(not opt for opt in cleaned_opts):
+                raise ValueError(f"Question {idx + 1} options must be non-empty")
+            if isinstance(correct_idx, bool):
+                raise ValueError(f"Question {idx + 1} correct_index must be an integer")  # noqa: TRY004
+            try:
+                c_idx = int(correct_idx)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Question {idx + 1} correct_index must be an integer") from exc
+            if c_idx < 0 or c_idx >= len(cleaned_opts):
+                raise ValueError(f"Question {idx + 1} correct_index is out of bounds")
+            normalized_questions.append((prompt, cleaned_opts, c_idx, q_type, points, meta))
+
+        elif q_type == "mcq_multi":
+            options = q.get("options")
+            if not isinstance(options, list) or len(options) < 2:
+                raise ValueError(f"Question {idx + 1} must have at least 2 options")
+            cleaned_opts = [str(o).strip() for o in options]
+            if any(not opt for opt in cleaned_opts):
+                raise ValueError(f"Question {idx + 1} options must be non-empty")
+
+            raw_ci = q.get("correct_indices")
+            if raw_ci is None:
+                raw_ci = meta.get("correct_indices")
+            if not isinstance(raw_ci, list) or len(raw_ci) == 0:
+                raise ValueError(
+                    f"Question {idx + 1} (mcq_multi) requires at least one correct_indices entry"
+                )
+            parsed_ci = []
+            for item in raw_ci:
+                if not _is_int_like(item):
+                    raise ValueError(
+                        f"Question {idx + 1} correct_indices entries must be integers"
+                    )
+                val = int(item)
+                if val < 0 or val >= len(cleaned_opts):
+                    raise ValueError(
+                        f"Question {idx + 1} correct_indices entry {val} is out of bounds"
+                    )
+                parsed_ci.append(val)
+            meta["correct_indices"] = sorted(set(parsed_ci))
+            normalized_questions.append((prompt, cleaned_opts, None, q_type, points, meta))
+
+        elif q_type == "short_answer":
+            kw_raw = q.get("expected_keywords")
+            if kw_raw is None:
+                kw_raw = meta.get("expected_keywords", [])
+            if isinstance(kw_raw, str):
+                keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+            elif isinstance(kw_raw, list):
+                keywords = [str(k).strip() for k in kw_raw if str(k).strip()]
+            else:
+                raise ValueError(f"Question {idx + 1} expected_keywords must be a list or string")
+            meta["expected_keywords"] = keywords
+
+            cs_raw = q.get("case_sensitive")
+            if cs_raw is None:
+                cs_raw = meta.get("case_sensitive", False)
+            meta["case_sensitive"] = bool(cs_raw)
+
+            rubric = q.get("rubric") if q.get("rubric") is not None else meta.get("rubric", "")
+            meta["rubric"] = str(rubric or "").strip()[:2000]
+
+            max_len_raw = q.get("max_length") if q.get("max_length") is not None else meta.get("max_length", 2000)
+            if not _is_int_like(max_len_raw):
+                raise ValueError(f"Question {idx + 1} max_length must be an integer")
+            max_len = int(max_len_raw)
+            if max_len < 50 or max_len > 20000:
+                raise ValueError(f"Question {idx + 1} max_length must be between 50 and 20000")
+            meta["max_length"] = max_len
+            normalized_questions.append((prompt, [], None, q_type, points, meta))
+
+        elif q_type == "exercise_upload":
+            instructions = (
+                q.get("instructions")
+                if q.get("instructions") is not None
+                else meta.get("instructions", "")
+            )
+            meta["instructions"] = str(instructions or "").strip()[:4000]
+
+            exts_raw = (
+                q.get("allowed_extensions")
+                if q.get("allowed_extensions") is not None
+                else meta.get("allowed_extensions", [])
+            )
+            if isinstance(exts_raw, str):
+                exts_list = [e.strip() for e in exts_raw.split(",") if e.strip()]
+            elif isinstance(exts_raw, list):
+                exts_list = [str(e).strip() for e in exts_raw if str(e).strip()]
+            else:
+                raise ValueError(
+                    f"Question {idx + 1} allowed_extensions must be a list or comma-separated string"
+                )
+            cleaned_exts = []
+            for ext in exts_list:
+                norm_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+                if len(norm_ext) <= 16:
+                    cleaned_exts.append(norm_ext)
+            meta["allowed_extensions"] = cleaned_exts
+
+            max_mb_raw = (
+                q.get("max_file_mb")
+                if q.get("max_file_mb") is not None
+                else meta.get("max_file_mb", DEFAULT_MAX_FILE_MB)
+            )
+            if isinstance(max_mb_raw, bool):
+                raise ValueError(f"Question {idx + 1} max_file_mb must be a number")
+            try:
+                max_mb = float(max_mb_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Question {idx + 1} max_file_mb must be a number") from exc
+            if max_mb < 0.5 or max_mb > MAX_ALLOWED_FILE_MB:
+                raise ValueError(
+                    f"Question {idx + 1} max_file_mb must be between 0.5 and {MAX_ALLOWED_FILE_MB}"
+                )
+            meta["max_file_mb"] = max_mb
+            normalized_questions.append((prompt, [], None, q_type, points, meta))
+
+        elif q_type == "coding":
+            lang = q.get("language") if q.get("language") is not None else meta.get("language", "python")
+            meta["language"] = (str(lang or "python").strip() or "python")[:32]
+            starter = (
+                q.get("starter_code")
+                if q.get("starter_code") is not None
+                else meta.get("starter_code", "")
+            )
+            meta["starter_code"] = str(starter or "")
+            tcs = q.get("test_cases") if q.get("test_cases") is not None else meta.get("test_cases", [])
+            if not isinstance(tcs, list):
+                raise ValueError(f"Question {idx + 1} test_cases must be a list")
+            meta["test_cases"] = [tc for tc in tcs if isinstance(tc, dict)]
+            normalized_questions.append((prompt, [], None, q_type, points, meta))
 
     if not normalized_questions:
         raise ValueError("At least one question is required")
 
     cleaned_desc = str(description or "").strip()
-    return cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions
+    return (
+        cleaned_id,
+        cleaned_title,
+        cleaned_desc,
+        duration,
+        normalized_questions,
+        cleaned_pool_size,
+        cleaned_shuffle,
+    )
 
 
-def create_exam_with_questions(exam_id, title, description="", duration_seconds=1800, questions=None):
+def create_exam_with_questions(
+    exam_id,
+    title,
+    description="",
+    duration_seconds=1800,
+    questions=None,
+    pool_size=None,
+    shuffle_options=False,
+):
     """Create a new exam and its question set in PostgreSQL without overwriting existing exams."""
-    cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions = _validate_exam_payload(
-        exam_id, title, description, duration_seconds, questions
+    (
+        cleaned_id,
+        cleaned_title,
+        cleaned_desc,
+        duration,
+        normalized_questions,
+        cleaned_pool_size,
+        cleaned_shuffle,
+    ) = _validate_exam_payload(
+        exam_id,
+        title,
+        description,
+        duration_seconds,
+        questions,
+        pool_size=pool_size,
+        shuffle_options=shuffle_options,
     )
 
     try:
         with db_cursor(commit=True) as cur:
             cur.execute(
                 """
-                INSERT INTO exams (id, title, description, duration_seconds, is_active)
-                VALUES (%s, %s, %s, %s, TRUE)
+                INSERT INTO exams (id, title, description, duration_seconds, is_active, pool_size, shuffle_options)
+                VALUES (%s, %s, %s, %s, TRUE, %s, %s)
                 """,
-                (cleaned_id, cleaned_title, cleaned_desc, duration),
+                (cleaned_id, cleaned_title, cleaned_desc, duration, cleaned_pool_size, cleaned_shuffle),
             )
-            for prompt, opts, c_idx in normalized_questions:
+            for prompt, opts, c_idx, q_type, points, meta in normalized_questions:
                 cur.execute(
                     """
-                    INSERT INTO questions (exam_id, prompt, options, correct_index)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO questions (exam_id, prompt, options, correct_index, question_type, points, metadata)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (cleaned_id, prompt, json.dumps(opts), c_idx),
+                    (
+                        cleaned_id,
+                        prompt,
+                        json.dumps(opts),
+                        c_idx,
+                        q_type,
+                        points,
+                        json.dumps(meta),
+                    ),
                 )
     except pg_errors.UniqueViolation as exc:
         raise ExamAlreadyExistsError(f"Exam '{cleaned_id}' already exists") from exc
@@ -434,16 +774,39 @@ def create_exam_with_questions(exam_id, title, description="", duration_seconds=
         "description": cleaned_desc,
         "duration_seconds": duration,
         "is_active": True,
+        "pool_size": cleaned_pool_size,
+        "shuffle_options": cleaned_shuffle,
         "question_count": len(normalized_questions),
     }
 
 
 def update_exam_with_questions(
-    exam_id, title, description="", duration_seconds=1800, questions=None, is_active=None
+    exam_id,
+    title,
+    description="",
+    duration_seconds=1800,
+    questions=None,
+    is_active=None,
+    pool_size=None,
+    shuffle_options=False,
 ):
     """Update an existing exam and replace its question set in PostgreSQL."""
-    cleaned_id, cleaned_title, cleaned_desc, duration, normalized_questions = _validate_exam_payload(
-        exam_id, title, description, duration_seconds, questions
+    (
+        cleaned_id,
+        cleaned_title,
+        cleaned_desc,
+        duration,
+        normalized_questions,
+        cleaned_pool_size,
+        cleaned_shuffle,
+    ) = _validate_exam_payload(
+        exam_id,
+        title,
+        description,
+        duration_seconds,
+        questions,
+        pool_size=pool_size,
+        shuffle_options=shuffle_options,
     )
 
     with db_cursor(commit=True) as cur:
@@ -459,19 +822,37 @@ def update_exam_with_questions(
             SET title = %s,
                 description = %s,
                 duration_seconds = %s,
-                is_active = %s
+                is_active = %s,
+                pool_size = %s,
+                shuffle_options = %s
             WHERE id = %s
             """,
-            (cleaned_title, cleaned_desc, duration, active_flag, cleaned_id),
+            (
+                cleaned_title,
+                cleaned_desc,
+                duration,
+                active_flag,
+                cleaned_pool_size,
+                cleaned_shuffle,
+                cleaned_id,
+            ),
         )
         cur.execute("DELETE FROM questions WHERE exam_id = %s", (cleaned_id,))
-        for prompt, opts, c_idx in normalized_questions:
+        for prompt, opts, c_idx, q_type, points, meta in normalized_questions:
             cur.execute(
                 """
-                INSERT INTO questions (exam_id, prompt, options, correct_index)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO questions (exam_id, prompt, options, correct_index, question_type, points, metadata)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (cleaned_id, prompt, json.dumps(opts), c_idx),
+                (
+                    cleaned_id,
+                    prompt,
+                    json.dumps(opts),
+                    c_idx,
+                    q_type,
+                    points,
+                    json.dumps(meta),
+                ),
             )
 
     invalidate_exam_cache(cleaned_id)
@@ -481,6 +862,8 @@ def update_exam_with_questions(
         "description": cleaned_desc,
         "duration_seconds": duration,
         "is_active": active_flag,
+        "pool_size": cleaned_pool_size,
+        "shuffle_options": cleaned_shuffle,
         "question_count": len(normalized_questions),
     }
 
@@ -508,9 +891,51 @@ def deactivate_exam(exam_id):
     return updated
 
 
-def grade_exam_answers(exam_id, answers):
-    """Grade a mapping of {question_index_str: selected_option_index} server-side."""
-    questions = get_exam_questions(exam_id, include_answers=True)
+def validate_submission_attachments(exam_id, answers, attempt_id=None):
+    """Validate bounded size and allowed extensions for exercise_upload answers."""
+    if not isinstance(answers, dict) or not answers:
+        return
+    questions = get_exam_questions(exam_id, include_answers=True, attempt_id=attempt_id)
+    if not questions:
+        return
+
+    for idx, q in enumerate(questions):
+        ans = answers.get(str(idx))
+        if ans is None:
+            ans = answers.get(idx)
+        if not isinstance(ans, dict):
+            continue
+        meta = q.get("metadata") or {}
+        max_mb = float(meta.get("max_file_mb") or DEFAULT_MAX_FILE_MB)
+        max_bytes = int(min(max_mb, MAX_ALLOWED_FILE_MB) * 1024 * 1024)
+        allowed_exts = [str(e).lower() for e in (meta.get("allowed_extensions") or [])]
+
+        data_uri = ans.get("data_uri") or ans.get("file_data")
+        file_name = str(ans.get("file_name") or "").strip()
+
+        if allowed_exts and (file_name or (isinstance(data_uri, str) and data_uri)):
+            if not file_name:
+                raise ValueError(
+                    f"Question {idx + 1}: file_name is required when attaching a file (permitted: {', '.join(allowed_exts)})"
+                )
+            lower_name = file_name.lower()
+            if not any(lower_name.endswith(ext) for ext in allowed_exts):
+                raise ValueError(
+                    f"Question {idx + 1}: file extension not allowed (permitted: {', '.join(allowed_exts)})"
+                )
+
+        if isinstance(data_uri, str) and data_uri:
+            b64_part = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
+            approx_bytes = (len(b64_part) * 3) // 4
+            if approx_bytes > max_bytes:
+                raise ValueError(
+                    f"Question {idx + 1}: attached file exceeds {max_mb:g} MB limit"
+                )
+
+
+def grade_exam_answers(exam_id, answers, attempt_id=None):
+    """Grade mixed-type answers server-side while preserving legacy MCQ output fields."""
+    questions = get_exam_questions(exam_id, include_answers=True, attempt_id=attempt_id)
     if questions is None:
         raise LookupError(f"Exam not found: {exam_id}")
     if not isinstance(answers, dict):
@@ -518,25 +943,132 @@ def grade_exam_answers(exam_id, answers):
 
     correct = 0
     answered = 0
+    earned_points = 0.0
+    max_points = 0.0
+    has_pending_manual = False
+    question_grades = {}
+
     for idx, q in enumerate(questions):
-        selected = answers.get(str(idx))
-        if selected is None:
-            selected = answers.get(idx)
-        if selected is None or isinstance(selected, bool):
-            continue
-        try:
-            selected_idx = int(selected)
-        except (TypeError, ValueError):
-            continue
-        if 0 <= selected_idx < len(q["options"]):
-            answered += 1
-            if selected_idx == q["correct_index"]:
-                correct += 1
+        q_type = q.get("question_type") or "mcq_single"
+        q_points = float(q.get("points") if q.get("points") is not None else 1)
+        max_points += q_points
+
+        raw_ans = answers.get(str(idx))
+        if raw_ans is None:
+            raw_ans = answers.get(idx)
+
+        q_earned = 0.0
+        q_status = "auto_graded"
+        feedback = ""
+
+        if q_type == "mcq_single":
+            if _is_int_like(raw_ans):
+                selected_idx = int(raw_ans)
+                opts = q.get("options") or []
+                if 0 <= selected_idx < len(opts):
+                    answered += 1
+                    if selected_idx == q.get("correct_index"):
+                        correct += 1
+                        q_earned = q_points
+
+        elif q_type == "mcq_multi":
+            opts = q.get("options") or []
+            num_opts = len(opts)
+            correct_set = {
+                int(x)
+                for x in ((q.get("metadata") or {}).get("correct_indices") or [])
+                if _is_int_like(x)
+            }
+            selected_set = set()
+            if isinstance(raw_ans, list):
+                for item in raw_ans:
+                    if _is_int_like(item):
+                        val = int(item)
+                        if 0 <= val < num_opts:
+                            selected_set.add(val)
+            if selected_set:
+                answered += 1
+            if correct_set:
+                if selected_set == correct_set:
+                    correct += 1
+                    q_earned = q_points
+                elif selected_set:
+                    hits = len(selected_set & correct_set)
+                    misses = len(selected_set - correct_set)
+                    raw_ratio = (hits - misses) / len(correct_set)
+                    q_earned = round(max(0.0, raw_ratio) * q_points, 2)
+
+        elif q_type == "short_answer":
+            if isinstance(raw_ans, dict):
+                text = str(raw_ans.get("text") or raw_ans.get("answer") or "").strip()
+            elif isinstance(raw_ans, str):
+                text = raw_ans.strip()
+            else:
+                text = ""
+            if text:
+                answered += 1
+
+            meta = q.get("metadata") or {}
+            keywords = [str(k).strip() for k in (meta.get("expected_keywords") or []) if str(k).strip()]
+            if keywords:
+                case_sensitive = bool(meta.get("case_sensitive", False))
+                haystack = text if case_sensitive else text.lower()
+                matched = sum(
+                    1
+                    for kw in keywords
+                    if (kw if case_sensitive else kw.lower()) in haystack
+                )
+                q_earned = round((matched / len(keywords)) * q_points, 2)
+                if matched == len(keywords):
+                    correct += 1
+                feedback = f"Matched {matched}/{len(keywords)} expected keyword(s)"
+            else:
+                q_status = "pending_manual"
+                has_pending_manual = True
+
+        elif q_type == "exercise_upload":
+            if isinstance(raw_ans, dict):
+                has_notes = bool(str(raw_ans.get("notes") or raw_ans.get("text") or "").strip())
+                has_file = bool(raw_ans.get("file_name") or raw_ans.get("data_uri"))
+                if has_notes or has_file:
+                    answered += 1
+            elif isinstance(raw_ans, str) and raw_ans.strip():
+                answered += 1
+            q_status = "pending_manual"
+            has_pending_manual = True
+
+        elif q_type == "coding":
+            if isinstance(raw_ans, dict):
+                if str(raw_ans.get("code") or "").strip():
+                    answered += 1
+            elif isinstance(raw_ans, str) and raw_ans.strip():
+                answered += 1
+            q_status = "pending_manual"
+            has_pending_manual = True
+
+        earned_points += q_earned
+        question_grades[str(idx)] = {
+            "question_id": q.get("id"),
+            "question_type": q_type,
+            "earned_points": round(q_earned, 2),
+            "max_points": round(q_points, 2),
+            "status": q_status,
+            "feedback": feedback,
+        }
 
     total = len(questions)
+    earned_points = round(earned_points, 2)
+    max_points = round(max_points, 2)
+    percentage = round((earned_points / max_points) * 100, 1) if max_points else 0.0
+    grading_status = "pending_review" if has_pending_manual else "graded"
+
     return {
         "correct": correct,
         "answered": answered,
         "total": total,
-        "percentage": round((correct / total) * 100, 1) if total else 0.0,
+        "percentage": percentage,
+        "earned_points": earned_points,
+        "max_points": max_points,
+        "grading_status": grading_status,
+        "question_grades": question_grades,
     }

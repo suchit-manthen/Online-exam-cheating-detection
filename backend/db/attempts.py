@@ -1,9 +1,12 @@
 import json
+import math
 from collections import defaultdict
 from datetime import UTC, datetime
 
 from config import Config
 from services.scoring_service import (
+    SOFT_BEHAVIORAL_EVENTS,
+    check_termination_reason,
     compute_final_status,
     compute_warning_level,
     summarize_attempt_reason,
@@ -212,7 +215,23 @@ def get_active_attempt_for_user(user_id, account_id=None):
         }
 
 
-def save_submission(attempt_id, answers, score, total_questions):
+def save_submission(
+    attempt_id,
+    answers,
+    score,
+    total_questions,
+    question_grades=None,
+    earned_points=None,
+    max_points=None,
+    grading_status="graded",
+):
+    safe_grades = question_grades if isinstance(question_grades, dict) else {}
+    safe_earned = float(score or 0) if earned_points is None else float(earned_points)
+    safe_max = float(total_questions or 0) if max_points is None else float(max_points)
+    safe_grading_status = (
+        grading_status if grading_status in ("graded", "pending_review") else "graded"
+    )
+
     with db_cursor(commit=True) as cur:
         cur.execute(
             "SELECT status FROM exam_attempts WHERE id = %s FOR UPDATE",
@@ -223,8 +242,11 @@ def save_submission(attempt_id, answers, score, total_questions):
             return False
         cur.execute(
             """
-            INSERT INTO submissions (attempt_id, answers, score, total_questions, submitted_at)
-            SELECT %s, %s, %s, %s, NOW()
+            INSERT INTO submissions (
+                attempt_id, answers, score, total_questions,
+                question_grades, earned_points, max_points, grading_status, submitted_at
+            )
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, NOW()
             WHERE EXISTS (
                 SELECT 1 FROM exam_attempts WHERE id = %s AND status = 'ONGOING'
             )
@@ -232,27 +254,53 @@ def save_submission(attempt_id, answers, score, total_questions):
                 SET answers = EXCLUDED.answers,
                     score = EXCLUDED.score,
                     total_questions = EXCLUDED.total_questions,
+                    question_grades = EXCLUDED.question_grades,
+                    earned_points = EXCLUDED.earned_points,
+                    max_points = EXCLUDED.max_points,
+                    grading_status = EXCLUDED.grading_status,
                     submitted_at = NOW()
                 WHERE EXISTS (
                     SELECT 1 FROM exam_attempts WHERE id = %s AND status = 'ONGOING'
                 )
             """,
-            (attempt_id, json.dumps(answers or {}), score, total_questions, attempt_id, attempt_id),
+            (
+                attempt_id,
+                json.dumps(answers or {}),
+                score,
+                total_questions,
+                json.dumps(safe_grades),
+                safe_earned,
+                safe_max,
+                safe_grading_status,
+                attempt_id,
+                attempt_id,
+            ),
         )
         return cur.rowcount > 0
 
 
 def _fetch_event_counts(cur, attempt_id):
+    counts, _ = _fetch_event_stats(cur, attempt_id)
+    return counts
+
+
+def _fetch_event_stats(cur, attempt_id):
     cur.execute(
         """
-        SELECT event_type, COUNT(*)
+        SELECT event_type, COUNT(*), COALESCE(SUM(weight), 0)
         FROM cheating_events
         WHERE attempt_id = %s
         GROUP BY event_type
         """,
         (attempt_id,),
     )
-    return {row[0]: int(row[1]) for row in cur.fetchall()}
+    counts = {}
+    hard_score = 0
+    for event_type, cnt, total_weight in cur.fetchall():
+        counts[event_type] = int(cnt)
+        if event_type not in SOFT_BEHAVIORAL_EVENTS:
+            hard_score += int(total_weight or 0)
+    return counts, hard_score
 
 
 def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
@@ -272,7 +320,7 @@ def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
             return None
 
         score, current_status, persisted_reason = row
-        event_counts = _fetch_event_counts(cur, attempt_id)
+        event_counts, hard_score = _fetch_event_stats(cur, attempt_id)
 
         if current_status in ("TERMINATED", "COMPLETED", "FLAGGED"):
             status = current_status
@@ -281,7 +329,7 @@ def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
             )
         else:
             status, computed_term_reason = compute_final_status(
-                score, event_counts, threshold=limit
+                score, event_counts, threshold=limit, hard_score=hard_score
             )
             if status == "TERMINATED":
                 reason = computed_term_reason or summarize_attempt_reason(
@@ -455,26 +503,31 @@ def evaluate_attempt(attempt_id, threshold=None):
         score, status = row
         admin_status = None
         term_reason = None
+        hard_score = None
 
-        if score >= limit and status == "ONGOING":
-            admin_status = "TERMINATED"
-            event_counts = _fetch_event_counts(cur, attempt_id)
-            term_reason = summarize_attempt_reason(admin_status, score, event_counts, threshold=limit)
-            cur.execute(
-                """
-                UPDATE exam_attempts
-                SET status = %s,
-                    flag_reason = %s,
-                    ended_at = NOW(),
-                    last_heartbeat_at = NOW()
-                WHERE id = %s
-                """,
-                (admin_status, term_reason, attempt_id),
+        if status == "ONGOING":
+            event_counts, hard_score = _fetch_event_stats(cur, attempt_id)
+            computed_reason = check_termination_reason(
+                score, event_counts, threshold=limit, hard_score=hard_score
             )
+            if computed_reason:
+                admin_status = "TERMINATED"
+                term_reason = computed_reason
+                cur.execute(
+                    """
+                    UPDATE exam_attempts
+                    SET status = %s,
+                        flag_reason = %s,
+                        ended_at = NOW(),
+                        last_heartbeat_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (admin_status, term_reason, attempt_id),
+                )
 
         return {
             "status": admin_status,
-            "warning": compute_warning_level(score, limit),
+            "warning": compute_warning_level(score, limit, hard_score=hard_score),
             "termination_reason": term_reason,
             "cheating_score": score,
         }
@@ -529,14 +582,40 @@ def has_identity_warning(attempt_id):
         return cur.fetchone() is not None
 
 
-def list_attempts_paginated(limit=None, offset=0, status=None, search=None):
-    """List exam attempts with optional status/search filters and pagination, returning (items, total)."""
+def _parse_json_field(val, default):
+    if val is None:
+        return default
+    if isinstance(val, type(default)):
+        return val
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return parsed if isinstance(parsed, type(default)) else default
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
+def _compute_submission_percentage(exam_score, total_questions, earned_points, max_points):
+    if max_points is not None and float(max_points) > 0 and earned_points is not None:
+        return round((float(earned_points) / float(max_points)) * 100, 1)
+    if total_questions:
+        return round((exam_score / total_questions) * 100, 1)
+    return 0.0
+
+
+def list_attempts_paginated(limit=None, offset=0, status=None, search=None, grading_status=None):
+    """List exam attempts with optional status/search/grading filters and pagination, returning (items, total)."""
     where_clauses = []
     params = []
 
     if status and str(status).strip().upper() not in ("", "ALL"):
         where_clauses.append("ea.status = %s")
         params.append(str(status).strip().upper())
+
+    if grading_status and str(grading_status).strip().lower() in ("graded", "pending_review"):
+        where_clauses.append("s.grading_status = %s")
+        params.append(str(grading_status).strip().lower())
 
     if search and str(search).strip():
         pattern = f"%{str(search).strip()}%"
@@ -552,6 +631,7 @@ def list_attempts_paginated(limit=None, offset=0, status=None, search=None):
             f"""
             SELECT COUNT(*)
             FROM exam_attempts ea
+            LEFT JOIN submissions s ON s.attempt_id = ea.id
             {where_sql}
             """,
             tuple(params),
@@ -586,7 +666,12 @@ def list_attempts_paginated(limit=None, offset=0, status=None, search=None):
                 ea.reviewed_at,
                 s.score AS exam_score,
                 s.total_questions,
-                s.submitted_at
+                s.submitted_at,
+                s.earned_points,
+                s.max_points,
+                s.grading_status,
+                s.graded_by,
+                s.graded_at
             FROM exam_attempts ea
             LEFT JOIN submissions s ON s.attempt_id = ea.id
             {where_sql}
@@ -632,6 +717,11 @@ def list_attempts_paginated(limit=None, offset=0, status=None, search=None):
                 exam_score,
                 total_questions,
                 submitted_at,
+                earned_points,
+                max_points,
+                row_grading_status,
+                graded_by,
+                graded_at,
             ) = r
             event_counts = counts_by_attempt.get(attempt_id, {})
             total_events = sum(event_counts.values())
@@ -640,7 +730,14 @@ def list_attempts_paginated(limit=None, offset=0, status=None, search=None):
                 submission = {
                     "score": exam_score,
                     "total_questions": total_questions,
-                    "percentage": round((exam_score / total_questions) * 100, 1) if total_questions else 0.0,
+                    "percentage": _compute_submission_percentage(
+                        exam_score, total_questions, earned_points, max_points
+                    ),
+                    "earned_points": float(earned_points) if earned_points is not None else float(exam_score),
+                    "max_points": float(max_points) if max_points is not None else float(total_questions),
+                    "grading_status": row_grading_status or "graded",
+                    "graded_by": graded_by,
+                    "graded_at": graded_at.isoformat() if graded_at else None,
                     "submitted_at": submitted_at.isoformat() if submitted_at else None,
                 }
             results.append({
@@ -709,7 +806,14 @@ def get_attempt_details(attempt_id):
                 s.score AS exam_score,
                 s.total_questions,
                 s.submitted_at,
-                ea.max_frame_gap_seconds
+                ea.max_frame_gap_seconds,
+                s.answers,
+                s.question_grades,
+                s.earned_points,
+                s.max_points,
+                s.grading_status,
+                s.graded_by,
+                s.graded_at
             FROM exam_attempts ea
             LEFT JOIN submissions s ON s.attempt_id = ea.id
             WHERE ea.id = %s
@@ -742,12 +846,35 @@ def get_attempt_details(attempt_id):
         submission = None
         if attempt[13] is not None and attempt[14] is not None:
             total_q = attempt[14]
+            earned_pts = attempt[19]
+            max_pts = attempt[20]
             submission = {
                 "score": attempt[13],
                 "total_questions": total_q,
-                "percentage": round((attempt[13] / total_q) * 100, 1) if total_q else 0.0,
+                "percentage": _compute_submission_percentage(
+                    attempt[13], total_q, earned_pts, max_pts
+                ),
+                "answers": _parse_json_field(attempt[17], {}),
+                "question_grades": _parse_json_field(attempt[18], {}),
+                "earned_points": float(earned_pts) if earned_pts is not None else float(attempt[13]),
+                "max_points": float(max_pts) if max_pts is not None else float(total_q),
+                "grading_status": attempt[21] or "graded",
+                "graded_by": attempt[22],
+                "graded_at": attempt[23].isoformat() if attempt[23] else None,
                 "submitted_at": attempt[15].isoformat() if attempt[15] else None,
             }
+
+        exam_questions = []
+        if submission is not None:
+            try:
+                from services.exam_service import get_exam_questions
+
+                exam_questions = (
+                    get_exam_questions(attempt[1], include_answers=True, attempt_id=attempt_id)
+                    or []
+                )
+            except Exception:  # noqa: BLE001
+                exam_questions = []
 
         storage = get_storage_service()
         resolve_url = getattr(storage, "resolve_evidence_url", None)
@@ -790,7 +917,175 @@ def get_attempt_details(attempt_id):
                 "flag_reason": persisted_flag_reason or summarize_attempt_reason(status, score, event_counts),
             },
             "events": resolved_events,
+            "questions": exam_questions,
         }
+
+
+def list_pending_grading():
+    """Return all submissions awaiting manual grading review."""
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                s.attempt_id,
+                ea.user_id,
+                ea.exam_id,
+                COALESCE(e.title, ea.exam_id) AS exam_title,
+                ea.status,
+                s.score,
+                s.total_questions,
+                s.earned_points,
+                s.max_points,
+                s.grading_status,
+                s.question_grades,
+                s.submitted_at
+            FROM submissions s
+            JOIN exam_attempts ea ON ea.id = s.attempt_id
+            LEFT JOIN exams e ON e.id = ea.exam_id
+            WHERE s.grading_status = 'pending_review'
+            ORDER BY s.submitted_at ASC, s.id ASC
+            """
+        )
+        rows = cur.fetchall()
+
+    items = []
+    for r in rows:
+        q_grades = _parse_json_field(r[10], {})
+        pending_count = sum(
+            1
+            for g in q_grades.values()
+            if isinstance(g, dict) and g.get("status") == "pending_manual"
+        )
+        items.append({
+            "attempt_id": r[0],
+            "user_id": r[1],
+            "exam_id": r[2],
+            "exam_title": r[3],
+            "status": r[4],
+            "score": r[5],
+            "total_questions": r[6],
+            "earned_points": float(r[7]) if r[7] is not None else float(r[5] or 0),
+            "max_points": float(r[8]) if r[8] is not None else float(r[6] or 0),
+            "grading_status": r[9] or "pending_review",
+            "pending_count": pending_count,
+            "question_grades": q_grades,
+            "submitted_at": r[11].isoformat() if r[11] else None,
+        })
+    return items
+
+
+def grade_submission_manual(attempt_id, grades_input, grader_email):
+    """Save admin manual grades & feedback for a submission, recalculate totals, and return updated details."""
+    if not isinstance(grades_input, dict) or not grades_input:
+        raise ValueError("grades must be a non-empty object mapping question keys to score & feedback")
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            SELECT s.id, s.question_grades, s.answers, ea.exam_id
+            FROM submissions s
+            JOIN exam_attempts ea ON ea.id = s.attempt_id
+            WHERE s.attempt_id = %s
+            FOR UPDATE OF s
+            """,
+            (attempt_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        question_grades = _parse_json_field(row[1], {})
+        answers = _parse_json_field(row[2], {})
+        exam_id = row[3]
+
+        if not question_grades:
+            try:
+                from services.exam_service import grade_exam_answers
+
+                baseline = grade_exam_answers(exam_id, answers, attempt_id=attempt_id)
+                question_grades = baseline.get("question_grades") or {}
+            except Exception:  # noqa: BLE001
+                question_grades = {}
+
+        updated_grades = dict(question_grades)
+        for raw_key, entry in grades_input.items():
+            q_key = str(raw_key)
+            if q_key not in updated_grades:
+                raise ValueError(f"Unknown question key '{q_key}' for this submission")
+            if not isinstance(entry, dict):
+                raise ValueError(f"Grade entry for question '{q_key}' must be an object")
+
+            existing_entry = dict(updated_grades[q_key])
+            max_pts = float(existing_entry.get("max_points", 1) or 0)
+            raw_earned = entry.get("earned_points")
+            if isinstance(raw_earned, bool) or raw_earned is None:
+                raise ValueError(f"earned_points for question '{q_key}' must be a number")
+            try:
+                earned_val = float(raw_earned)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"earned_points for question '{q_key}' must be a number") from exc
+            if not math.isfinite(earned_val) or earned_val < 0 or earned_val > max_pts:
+                raise ValueError(
+                    f"earned_points for question '{q_key}' must be between 0 and {max_pts:g}"
+                )
+
+            raw_feedback = entry.get("feedback", existing_entry.get("feedback", ""))
+            if raw_feedback is not None and not isinstance(raw_feedback, str):
+                raise ValueError(f"feedback for question '{q_key}' must be a string")
+            feedback = str(raw_feedback or "").strip()
+            if len(feedback) > 2000:
+                raise ValueError(f"feedback for question '{q_key}' must not exceed 2000 characters")
+
+            existing_entry["earned_points"] = round(earned_val, 2)
+            existing_entry["feedback"] = feedback
+            existing_entry["status"] = "manually_graded"
+            updated_grades[q_key] = existing_entry
+
+        total_earned = round(
+            sum(float(g.get("earned_points", 0) or 0) for g in updated_grades.values()),
+            2,
+        )
+        total_max = round(
+            sum(float(g.get("max_points", 0) or 0) for g in updated_grades.values()),
+            2,
+        )
+        still_pending = any(
+            isinstance(g, dict) and g.get("status") == "pending_manual"
+            for g in updated_grades.values()
+        )
+        new_grading_status = "pending_review" if still_pending else "graded"
+        full_credit_count = sum(
+            1
+            for g in updated_grades.values()
+            if isinstance(g, dict)
+            and float(g.get("max_points", 0) or 0) > 0
+            and float(g.get("earned_points", 0) or 0) >= float(g.get("max_points", 0) or 0)
+        )
+
+        cur.execute(
+            """
+            UPDATE submissions
+            SET question_grades = %s,
+                earned_points = %s,
+                max_points = %s,
+                score = %s,
+                grading_status = %s,
+                graded_by = %s,
+                graded_at = NOW()
+            WHERE attempt_id = %s
+            """,
+            (
+                json.dumps(updated_grades),
+                total_earned,
+                total_max,
+                full_credit_count,
+                new_grading_status,
+                grader_email,
+                attempt_id,
+            ),
+        )
+
+    return get_attempt_details(attempt_id)
 
 
 def review_attempt(attempt_id, new_status, reviewer_email, review_note=""):

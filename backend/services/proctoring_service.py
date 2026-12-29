@@ -16,7 +16,15 @@ try:
 except ImportError:
     flush_attempt_telemetry = None
 from db.events import log_event_and_evaluate
-from proctoring.face import analyze_face, get_face_detector_status
+from proctoring.face import (
+    BASELINE_PITCH_DEG_CLAMP,
+    BASELINE_PITCH_RATIO_DEFAULT,
+    BASELINE_PITCH_RATIO_MAX,
+    BASELINE_PITCH_RATIO_MIN,
+    BASELINE_YAW_CLAMP,
+    analyze_face,
+    get_face_detector_status,
+)
 from proctoring.face_auth import (
     evaluate_face_match,
     get_face_embedding as extract_embedding,
@@ -37,6 +45,7 @@ logger = logging.getLogger(__name__)
 _S = Config.PROCTORING_SETTINGS
 
 NO_FACE_THRESHOLD = _S["no_face_consecutive"]
+NO_FACE_MIN_DWELL = _S["no_face_min_dwell_seconds"]
 NO_FACE_COOLDOWN = _S["no_face_cooldown"]
 
 MULTIPLE_FACES_CONSECUTIVE = _S["multiple_faces_consecutive"]
@@ -46,9 +55,11 @@ PHONE_CONSECUTIVE = _S["phone_consecutive"]
 PHONE_COOLDOWN = _S["phone_cooldown"]
 
 HEAD_CONSECUTIVE = _S["head_consecutive"]
+HEAD_MIN_DWELL = _S["head_min_dwell_seconds"]
 HEAD_COOLDOWN = _S["head_cooldown"]
 
 GAZE_CONSECUTIVE = _S["gaze_consecutive"]
+GAZE_MIN_DWELL = _S["gaze_min_dwell_seconds"]
 GAZE_COOLDOWN = _S["gaze_cooldown"]
 
 FACE_MISMATCH_THRESHOLD = _S["identity_match_threshold"]
@@ -66,6 +77,12 @@ HIGH_SEVERITY_EVIDENCE_EVENTS = frozenset({
     "MULTIPLE_FACES",
     "IDENTITY_MISMATCH_WARNING",
     "FACE_MISMATCH",
+    "NO_FACE",
+    "LOOKING_LEFT",
+    "LOOKING_RIGHT",
+    "LOOKING_DOWN",
+    "GAZE_LEFT",
+    "GAZE_RIGHT",
 })
 
 # Bounded TTL StateStore (automatically uses RedisStateStore when REDIS_URL is set)
@@ -84,6 +101,119 @@ def _setting(key, default=None):
 
 def cache_face_embedding(attempt_id, embedding):
     state_store.set_cached_embedding(attempt_id, embedding)
+
+
+def set_attempt_baseline(attempt_id, baseline):
+    """Store personal neutral pose & optional screen-edge gaze bounds for an attempt."""
+    if not isinstance(baseline, dict):
+        return
+    state_store.update_state(attempt_id, {"pose_baseline": dict(baseline)})
+
+
+def get_attempt_baseline(attempt_id):
+    base = state_store.get_state(attempt_id).get("pose_baseline")
+    return dict(base) if isinstance(base, dict) else None
+
+
+def _clamp_val(value, lo, hi):
+    return max(lo, min(hi, float(value)))
+
+
+def _update_baseline_ema(attempt_id, metrics):
+    """Slowly adapt the student's neutral pose baseline during clean centered frames."""
+    if not isinstance(metrics, dict):
+        return
+    yaw = metrics.get("yaw_offset")
+    pitch_ratio = metrics.get("pitch_ratio")
+    pitch_deg = metrics.get("pitch_deg")
+    if yaw is None and pitch_ratio is None and pitch_deg is None:
+        return
+
+    alpha = _clamp_val(getattr(Config, "BASELINE_EMA_ALPHA", 0.02), 0.001, 0.25)
+    current = get_attempt_baseline(attempt_id)
+    if current is None:
+        seeded = {
+            "yaw": round(_clamp_val(yaw, -BASELINE_YAW_CLAMP, BASELINE_YAW_CLAMP), 4) if yaw is not None else 0.0,
+            "pitch_ratio": (
+                round(_clamp_val(pitch_ratio, BASELINE_PITCH_RATIO_MIN, BASELINE_PITCH_RATIO_MAX), 4)
+                if pitch_ratio is not None
+                else BASELINE_PITCH_RATIO_DEFAULT
+            ),
+            "pitch_deg": (
+                round(_clamp_val(pitch_deg, -BASELINE_PITCH_DEG_CLAMP, BASELINE_PITCH_DEG_CLAMP), 2)
+                if pitch_deg is not None
+                else 0.0
+            ),
+        }
+        state_store.update_state(attempt_id, {"pose_baseline": seeded})
+        return
+
+    updated = dict(current)
+    if yaw is not None:
+        blended_yaw = (1.0 - alpha) * float(updated.get("yaw", 0.0)) + alpha * float(yaw)
+        updated["yaw"] = round(_clamp_val(blended_yaw, -BASELINE_YAW_CLAMP, BASELINE_YAW_CLAMP), 4)
+    if pitch_ratio is not None:
+        prev_pr = float(updated.get("pitch_ratio", BASELINE_PITCH_RATIO_DEFAULT))
+        blended_pr = (1.0 - alpha) * prev_pr + alpha * float(pitch_ratio)
+        updated["pitch_ratio"] = round(
+            _clamp_val(blended_pr, BASELINE_PITCH_RATIO_MIN, BASELINE_PITCH_RATIO_MAX), 4
+        )
+    if pitch_deg is not None:
+        prev_pd = float(updated.get("pitch_deg", 0.0))
+        blended_pd = (1.0 - alpha) * prev_pd + alpha * float(pitch_deg)
+        updated["pitch_deg"] = round(
+            _clamp_val(blended_pd, -BASELINE_PITCH_DEG_CLAMP, BASELINE_PITCH_DEG_CLAMP), 2
+        )
+    state_store.update_state(attempt_id, {"pose_baseline": updated})
+
+
+def _track_dwell(attempt_id, key, now):
+    """Track wall-clock elapsed seconds a continuous signal has persisted."""
+    state_key = f"dwell_start:{key}"
+    state = state_store.get_state(attempt_id)
+    start_ts = state.get(state_key)
+    if start_ts is None:
+        state_store.update_state(attempt_id, {state_key: float(now)})
+        return 0.0
+    return max(0.0, float(now) - float(start_ts))
+
+
+def _reset_dwell(attempt_id, key):
+    state_key = f"dwell_start:{key}"
+    state = state_store.get_state(attempt_id)
+    if state.get(state_key) is not None:
+        state_store.update_state(attempt_id, {state_key: None})
+
+
+def _record_soft_window_event(attempt_id, now):
+    """Record a soft behavioral event in the rolling time window and apply clean-streak decay."""
+    window = max(30, int(getattr(Config, "SOFT_EVENT_WINDOW_SECONDS", 300)))
+    decay = max(30, int(getattr(Config, "SOFT_EVENT_DECAY_SECONDS", 180)))
+    state = state_store.get_state(attempt_id)
+    raw_times = state.get("soft_event_times")
+    times = [float(t) for t in raw_times] if isinstance(raw_times, list) else []
+
+    # Prune timestamps outside the rolling window
+    cutoff = float(now) - window
+    times = [t for t in times if t >= cutoff]
+
+    # Clean-streak decay: if the student stayed clean longer than decay seconds, drop oldest soft point
+    if times and (float(now) - times[-1]) >= decay:
+        times = times[1:]
+
+    times.append(float(now))
+    state_store.update_state(attempt_id, {"soft_event_times": times})
+    return len(times), window
+
+
+def _get_soft_window_count(attempt_id, now):
+    window = max(30, int(getattr(Config, "SOFT_EVENT_WINDOW_SECONDS", 300)))
+    state = state_store.get_state(attempt_id)
+    raw_times = state.get("soft_event_times")
+    if not isinstance(raw_times, list):
+        return 0
+    cutoff = float(now) - window
+    return sum(1 for t in raw_times if float(t) >= cutoff)
 
 
 def _get_cached_embedding(attempt_id):
@@ -309,8 +439,8 @@ def _resolve_eval(attempt_id, logged_eval):
     return evaluated
 
 
-def process_frame(attempt_id, frame):
-    """Run AI checks with hysteresis, anti-swap rechecks, and evidence capture."""
+def process_frame(attempt_id, frame, ui_active=False):
+    """Run AI checks with dwell filtering, baseline EMA, anti-swap rechecks, and evidence capture."""
     now = time.time()
     _record_and_maybe_flush_telemetry(attempt_id, now)
 
@@ -319,7 +449,11 @@ def process_frame(attempt_id, frame):
     run_identity = has_biometric_ref and _should_run_identity_check(attempt_id, now)
 
     phone_detected = detect_phone(frame)
-    face_result = analyze_face(frame, return_crop=run_identity)
+    baseline = get_attempt_baseline(attempt_id)
+    try:
+        face_result = analyze_face(frame, return_crop=run_identity, baseline=baseline)
+    except TypeError:
+        face_result = analyze_face(frame, return_crop=run_identity)
 
     live_embedding = None
     if run_identity and face_result["faces"] == 1:
@@ -331,6 +465,7 @@ def process_frame(attempt_id, frame):
         if live_embedding is None:
             state_store.update_state(attempt_id, {"force_identity_recheck": True})
 
+    metrics = face_result.get("metrics") if isinstance(face_result, dict) else None
     response = {
         "faces_detected": face_result["faces"],
         "direction": face_result["direction"],
@@ -343,6 +478,8 @@ def process_frame(attempt_id, frame):
         "status": None,
         "warning": None,
         "termination_reason": None,
+        "ui_active": bool(ui_active),
+        "soft_window_count": _get_soft_window_count(attempt_id, now),
     }
 
     last_eval = None
@@ -363,19 +500,36 @@ def process_frame(attempt_id, frame):
 
     event = face_result["event"]
 
-    # ---------------- NO FACE ----------------
+    # ---------------- NO FACE (wall-clock dwell filters brief hand-scratch/eye-rub occlusions) ----------------
     if event == "NO_FACE":
         # Anti-swap: force immediate identity re-check once a single face returns
         state_store.update_state(attempt_id, {"force_identity_recheck": True})
         count = state_store.increment_counter(attempt_id, "no_face", now=now)
+        dwell = _track_dwell(attempt_id, "no_face", now)
         no_face_threshold = _setting("no_face_consecutive", NO_FACE_THRESHOLD)
+        no_face_min_dwell = _setting("no_face_min_dwell_seconds", NO_FACE_MIN_DWELL)
         no_face_cooldown = _setting("no_face_cooldown", NO_FACE_COOLDOWN)
-        if count >= no_face_threshold and state_store.try_acquire_cooldown(
-            attempt_id, "NO_FACE", no_face_cooldown, now=now
+        if (
+            count >= no_face_threshold
+            and dwell >= no_face_min_dwell
+            and state_store.try_acquire_cooldown(attempt_id, "NO_FACE", no_face_cooldown, now=now)
         ):
-            last_eval = _log_violation("NO_FACE", attempt_id, frame=frame, now=now)
+            win_count, win_secs = _record_soft_window_event(attempt_id, now)
+            last_eval = _log_violation(
+                "NO_FACE",
+                attempt_id,
+                frame=frame,
+                now=now,
+                details={
+                    "dwell_seconds": round(dwell, 1),
+                    "soft_window_count": win_count,
+                    "window_seconds": win_secs,
+                },
+            )
             response["confirmed_event"] = response["confirmed_event"] or "NO_FACE"
+            response["soft_window_count"] = win_count
             state_store.reset_counter(attempt_id, "no_face")
+            _reset_dwell(attempt_id, "no_face")
 
         _merge_eval(response, _resolve_eval(attempt_id, last_eval))
         if response["status"] == "TERMINATED":
@@ -383,6 +537,7 @@ def process_frame(attempt_id, frame):
         return response
 
     state_store.reset_counter(attempt_id, "no_face")
+    _reset_dwell(attempt_id, "no_face")
 
     # ---------------- MULTIPLE FACES ----------------
     if event == "MULTIPLE_FACES":
@@ -405,43 +560,82 @@ def process_frame(attempt_id, frame):
 
     state_store.reset_counter(attempt_id, "multiple_faces")
 
-    # ---------------- HEAD DIRECTION (yaw + pitch down, deduplicated with gaze) ----------------
+    # ---------------- HEAD DIRECTION (wall-clock dwell + baseline-calibrated, deduplicated with gaze) ----------------
     head_active = event in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN")
     head_consecutive = _setting("head_consecutive", HEAD_CONSECUTIVE)
+    head_min_dwell = _setting("head_min_dwell_seconds", HEAD_MIN_DWELL)
     head_cooldown = _setting("head_cooldown", HEAD_COOLDOWN)
     if head_active:
         h_count = state_store.increment_counter(attempt_id, f"head:{event}", now=now)
+        h_dwell = _track_dwell(attempt_id, f"head:{event}", now)
         for other in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN"):
             if other != event:
                 state_store.reset_counter(attempt_id, f"head:{other}")
-        if h_count >= head_consecutive and state_store.try_acquire_cooldown(
-            attempt_id, event, head_cooldown, now=now
+                _reset_dwell(attempt_id, f"head:{other}")
+        if (
+            h_count >= head_consecutive
+            and h_dwell >= head_min_dwell
+            and state_store.try_acquire_cooldown(attempt_id, event, head_cooldown, now=now)
         ):
-            last_eval = _log_violation(event, attempt_id, frame=frame, now=now)
+            win_count, win_secs = _record_soft_window_event(attempt_id, now)
+            head_details = {
+                "dwell_seconds": round(h_dwell, 1),
+                "soft_window_count": win_count,
+                "window_seconds": win_secs,
+            }
+            if isinstance(metrics, dict) and metrics.get("pitch_deg") is not None:
+                head_details["pitch_deg"] = round(float(metrics["pitch_deg"]), 1)
+            last_eval = _log_violation(event, attempt_id, frame=frame, now=now, details=head_details)
             response["confirmed_event"] = response["confirmed_event"] or event
+            response["soft_window_count"] = win_count
             state_store.reset_counter(attempt_id, f"head:{event}")
+            _reset_dwell(attempt_id, f"head:{event}")
     else:
-        state_store.reset_counter(attempt_id, "head:LOOKING_LEFT")
-        state_store.reset_counter(attempt_id, "head:LOOKING_RIGHT")
-        state_store.reset_counter(attempt_id, "head:LOOKING_DOWN")
+        for other in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN"):
+            state_store.reset_counter(attempt_id, f"head:{other}")
+            _reset_dwell(attempt_id, f"head:{other}")
 
-    # ---------------- GAZE DIRECTION (only when head isn't already turned) ----------------
+    # ---------------- GAZE DIRECTION (sustained off-screen fixation; suppressed while actively using UI) ----------------
     gaze_event = face_result.get("gaze_event")
     gaze_consecutive = _setting("gaze_consecutive", GAZE_CONSECUTIVE)
+    gaze_min_dwell = _setting("gaze_min_dwell_seconds", GAZE_MIN_DWELL)
     gaze_cooldown = _setting("gaze_cooldown", GAZE_COOLDOWN)
-    if not head_active and gaze_event in ("GAZE_LEFT", "GAZE_RIGHT"):
+    if not head_active and not ui_active and gaze_event in ("GAZE_LEFT", "GAZE_RIGHT"):
         g_count = state_store.increment_counter(attempt_id, f"gaze:{gaze_event}", now=now)
+        g_dwell = _track_dwell(attempt_id, f"gaze:{gaze_event}", now)
         other_gaze = "GAZE_RIGHT" if gaze_event == "GAZE_LEFT" else "GAZE_LEFT"
         state_store.reset_counter(attempt_id, f"gaze:{other_gaze}")
-        if g_count >= gaze_consecutive and state_store.try_acquire_cooldown(
-            attempt_id, gaze_event, gaze_cooldown, now=now
+        _reset_dwell(attempt_id, f"gaze:{other_gaze}")
+        if (
+            g_count >= gaze_consecutive
+            and g_dwell >= gaze_min_dwell
+            and state_store.try_acquire_cooldown(attempt_id, gaze_event, gaze_cooldown, now=now)
         ):
-            last_eval = _log_violation(gaze_event, attempt_id, frame=frame, now=now)
+            win_count, win_secs = _record_soft_window_event(attempt_id, now)
+            last_eval = _log_violation(
+                gaze_event,
+                attempt_id,
+                frame=frame,
+                now=now,
+                details={
+                    "dwell_seconds": round(g_dwell, 1),
+                    "soft_window_count": win_count,
+                    "window_seconds": win_secs,
+                },
+            )
             response["confirmed_event"] = response["confirmed_event"] or gaze_event
+            response["soft_window_count"] = win_count
             state_store.reset_counter(attempt_id, f"gaze:{gaze_event}")
+            _reset_dwell(attempt_id, f"gaze:{gaze_event}")
     else:
         state_store.reset_counter(attempt_id, "gaze:GAZE_LEFT")
         state_store.reset_counter(attempt_id, "gaze:GAZE_RIGHT")
+        _reset_dwell(attempt_id, "gaze:GAZE_LEFT")
+        _reset_dwell(attempt_id, "gaze:GAZE_RIGHT")
+
+    # Slowly adapt personal neutral pose baseline during clean centered frames
+    if not head_active and event is None and metrics is not None:
+        _update_baseline_ema(attempt_id, metrics)
 
     # ---------------- DUAL-BAND IDENTITY VERIFICATION (Anti-Swap) ----------------
     if has_biometric_ref and is_valid_biometric_embedding(live_embedding):

@@ -112,4 +112,113 @@ describe("AttemptDetails", () => {
       expect(getDetailsCount).toBe(1);
     });
   });
+
+  it("renders subjective student answers and saves manual grades via POST /admin/attempts/:id/grade", async () => {
+    let getDetailsCount = 0;
+    let submittedGradePayload = null;
+
+    const detailsWithPending = {
+      attempt: {
+        ...INITIAL_DETAILS.attempt,
+        status: "COMPLETED",
+        submission: {
+          score: 1,
+          total_questions: 2,
+          earned_points: 2,
+          max_points: 7,
+          percentage: 28.6,
+          grading_status: "pending_review",
+          answers: {
+            0: 1,
+            1: "Transactions guarantee atomicity and durability.",
+          },
+          question_grades: {
+            0: {
+              question_id: 1,
+              question_type: "mcq_single",
+              earned_points: 2,
+              max_points: 2,
+              status: "auto_graded",
+              feedback: "",
+            },
+            1: {
+              question_id: 2,
+              question_type: "short_answer",
+              earned_points: 0,
+              max_points: 5,
+              status: "pending_manual",
+              feedback: "",
+            },
+          },
+        },
+      },
+      events: [],
+      questions: [
+        { id: 1, question: "Pick right", question_type: "mcq_single", points: 2, options: ["No", "Yes"] },
+        { id: 2, question: "Explain ACID", question_type: "short_answer", points: 5, metadata: { rubric: "Mention atomicity" } },
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, opts) => {
+      const target = String(url);
+      const method = (opts?.method || "GET").toUpperCase();
+      if (target.includes("/admin/attempt/42/details") && method === "GET") {
+        getDetailsCount += 1;
+        return jsonResponse(detailsWithPending);
+      }
+      if (target.includes("/admin/attempts/42/grade") && method === "POST") {
+        submittedGradePayload = JSON.parse(opts.body);
+        return jsonResponse({
+          ...detailsWithPending,
+          attempt: {
+            ...detailsWithPending.attempt,
+            submission: {
+              ...detailsWithPending.attempt.submission,
+              earned_points: 6.5,
+              max_points: 7,
+              percentage: 92.9,
+              grading_status: "graded",
+              graded_by: "admin@example.com",
+              question_grades: {
+                ...detailsWithPending.attempt.submission.question_grades,
+                1: {
+                  question_id: 2,
+                  question_type: "short_answer",
+                  earned_points: 4.5,
+                  max_points: 5,
+                  status: "manually_graded",
+                  feedback: "Clear explanation",
+                },
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/admin/attempt/42"]}>
+        <Routes>
+          <Route path="/admin/attempt/:id" element={<AttemptDetails />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText(/Transactions guarantee atomicity and durability/i)).toBeInTheDocument();
+    expect(screen.getByText(/Mention atomicity/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Points for Question 2"), { target: { value: "4.5" } });
+    fireEvent.change(screen.getByLabelText("Feedback for Question 2"), { target: { value: "Clear explanation" } });
+    fireEvent.click(screen.getByRole("button", { name: /save grades/i }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent(/manual grades saved/i);
+    expect(submittedGradePayload).toEqual({
+      grades: {
+        1: { earned_points: 4.5, feedback: "Clear explanation" },
+      },
+    });
+    expect(screen.getByText(/6\.5 \/ 7 pts/i)).toBeInTheDocument();
+    expect(getDetailsCount).toBe(1);
+  });
 });

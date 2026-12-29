@@ -197,9 +197,117 @@ def get_face_detector_status():
 
 
 # --------------------------------------------------
-# HEAD MOVEMENT ANALYSIS (Distance-normalized, profile-tuned)
+# POSE & GAZE METRIC EXTRACTION + PERSONAL BASELINE CALIBRATION
 # --------------------------------------------------
-def analyze_head_direction(landmarks, yaw_threshold=None):
+BASELINE_YAW_CLAMP = 0.12
+BASELINE_PITCH_RATIO_MIN = 0.38
+BASELINE_PITCH_RATIO_MAX = 0.56
+BASELINE_PITCH_RATIO_DEFAULT = 0.48
+BASELINE_PITCH_DEG_CLAMP = 10.0
+
+
+def _clamp(value, lo, hi):
+    return max(lo, min(hi, float(value)))
+
+
+def extract_pose_metrics(landmarks, frame_shape=None):
+    """Extract raw normalized head yaw, pitch ratio, 3D pitch degrees, and bilateral iris ratio."""
+    yaw_offset = None
+    if landmarks is not None and len(landmarks) > 454:
+        left_x = landmarks[234].x
+        right_x = landmarks[454].x
+        face_width = right_x - left_x
+        if face_width > 1e-4:
+            face_center_x = (left_x + right_x) / 2.0
+            yaw_offset = float((landmarks[1].x - face_center_x) / face_width)
+
+    pitch_ratio = None
+    pitch_deg = None
+    if landmarks is not None and len(landmarks) > 263:
+        eye_mid_y = (landmarks[33].y + landmarks[263].y) / 2.0
+        face_height = landmarks[152].y - eye_mid_y
+        if face_height > 1e-4:
+            pitch_ratio = float((landmarks[1].y - eye_mid_y) / face_height)
+        pitch_deg = _estimate_pitch_degrees_pnp(landmarks, frame_shape)
+
+    iris_ratio = None
+    ratios = []
+    if landmarks is not None and len(landmarks) > 468:
+        r_left = _single_eye_ratio(landmarks, 33, 133, 468)
+        if r_left is not None:
+            ratios.append(r_left)
+    if landmarks is not None and len(landmarks) > 473:
+        r_right = _single_eye_ratio(landmarks, 362, 263, 473)
+        if r_right is not None:
+            ratios.append(r_right)
+    if ratios:
+        iris_ratio = float(sum(ratios) / len(ratios))
+
+    return {
+        "yaw_offset": yaw_offset,
+        "pitch_ratio": pitch_ratio,
+        "pitch_deg": pitch_deg,
+        "iris_ratio": iris_ratio,
+    }
+
+
+def compute_enrollment_baseline(landmarks_list, frame_shape=None, gaze_calibration_landmarks=None):
+    """
+    Compute a clamped personal neutral pose baseline from enrollment frames, plus
+    optional screen-edge gaze bounds when calibration frames are provided.
+    """
+    yaws, pitch_ratios, pitch_degs, iris_vals = [], [], [], []
+    for lms in landmarks_list or []:
+        if lms is None:
+            continue
+        m = extract_pose_metrics(lms, frame_shape=frame_shape)
+        if m["yaw_offset"] is not None:
+            yaws.append(m["yaw_offset"])
+        if m["pitch_ratio"] is not None:
+            pitch_ratios.append(m["pitch_ratio"])
+        if m["pitch_deg"] is not None:
+            pitch_degs.append(m["pitch_deg"])
+        if m["iris_ratio"] is not None:
+            iris_vals.append(m["iris_ratio"])
+
+    if not yaws and not pitch_ratios and not iris_vals:
+        return None
+
+    baseline = {
+        "yaw": round(_clamp(float(np.median(yaws)), -BASELINE_YAW_CLAMP, BASELINE_YAW_CLAMP), 4) if yaws else 0.0,
+        "pitch_ratio": (
+            round(_clamp(float(np.median(pitch_ratios)), BASELINE_PITCH_RATIO_MIN, BASELINE_PITCH_RATIO_MAX), 4)
+            if pitch_ratios
+            else BASELINE_PITCH_RATIO_DEFAULT
+        ),
+        "pitch_deg": (
+            round(_clamp(float(np.median(pitch_degs)), -BASELINE_PITCH_DEG_CLAMP, BASELINE_PITCH_DEG_CLAMP), 2)
+            if pitch_degs
+            else 0.0
+        ),
+    }
+
+    cal_iris = []
+    for lms in gaze_calibration_landmarks or []:
+        if lms is None:
+            continue
+        m = extract_pose_metrics(lms, frame_shape=frame_shape)
+        if m["iris_ratio"] is not None:
+            cal_iris.append(m["iris_ratio"])
+
+    if len(cal_iris) >= 2:
+        g_min = _clamp(min(cal_iris), 0.15, 0.45)
+        g_max = _clamp(max(cal_iris), 0.55, 0.85)
+        if g_max - g_min >= 0.08:
+            baseline["gaze_bounds"] = {"min": round(g_min, 4), "max": round(g_max, 4)}
+
+    return baseline
+
+
+# --------------------------------------------------
+# HEAD MOVEMENT ANALYSIS (Distance-normalized, baseline-calibrated)
+# --------------------------------------------------
+def analyze_head_direction(landmarks, yaw_threshold=None, baseline_yaw=0.0):
     threshold = yaw_threshold if yaw_threshold is not None else Config.PROCTORING_SETTINGS["head_yaw_threshold"]
     nose_x = landmarks[1].x
     left_x = landmarks[234].x
@@ -211,10 +319,11 @@ def analyze_head_direction(landmarks, yaw_threshold=None):
 
     face_center_x = (left_x + right_x) / 2.0
     normalized_offset = (nose_x - face_center_x) / face_width
+    adjusted_offset = normalized_offset - float(baseline_yaw or 0.0)
 
-    if normalized_offset > threshold:
+    if adjusted_offset > threshold:
         return "LEFT", "LOOKING_LEFT"
-    if normalized_offset < -threshold:
+    if adjusted_offset < -threshold:
         return "RIGHT", "LOOKING_RIGHT"
 
     return "CENTER", None
@@ -293,10 +402,18 @@ def _estimate_pitch_degrees_pnp(landmarks, frame_shape):
         return None
 
 
-def analyze_head_pitch(landmarks, frame_shape=None, pitch_down_deg=None, ratio_threshold=None):
+def analyze_head_pitch(
+    landmarks,
+    frame_shape=None,
+    pitch_down_deg=None,
+    ratio_threshold=None,
+    baseline_pitch_ratio=None,
+    baseline_pitch_deg=0.0,
+):
     """
     Detect sustained downward head tilt (e.g., looking at a phone/notes on a desk).
-    Combines a scale-invariant vertical nose ratio with 3D solvePnP when available.
+    Combines a scale-invariant vertical nose ratio with 3D solvePnP when available,
+    adjusted relative to the student's personal neutral baseline.
     Returns: (pitch_label: "CENTER"|"DOWN", event: None|"LOOKING_DOWN")
     """
     if len(landmarks) <= 263:
@@ -306,6 +423,9 @@ def analyze_head_pitch(landmarks, frame_shape=None, pitch_down_deg=None, ratio_t
     max_ratio = (
         ratio_threshold if ratio_threshold is not None else Config.PROCTORING_SETTINGS["head_pitch_ratio_threshold"]
     )
+    if baseline_pitch_ratio is not None:
+        ratio_shift = _clamp(float(baseline_pitch_ratio) - BASELINE_PITCH_RATIO_DEFAULT, -0.08, 0.08)
+        max_ratio = max_ratio + ratio_shift
 
     eye_mid_y = (landmarks[33].y + landmarks[263].y) / 2.0
     chin_y = landmarks[152].y
@@ -320,14 +440,14 @@ def analyze_head_pitch(landmarks, frame_shape=None, pitch_down_deg=None, ratio_t
 
     # Secondary check using 3D pose (+pitch_deg = chin down / forehead forward = LOOKING_DOWN)
     pitch_deg = _estimate_pitch_degrees_pnp(landmarks, frame_shape)
-    if pitch_deg is not None and pitch_deg >= abs(max_deg) and vertical_ratio >= 0.45:
+    if pitch_deg is not None and (pitch_deg - float(baseline_pitch_deg or 0.0)) >= abs(max_deg) and vertical_ratio >= 0.45:
         return "DOWN", "LOOKING_DOWN"
 
     return "CENTER", None
 
 
 # --------------------------------------------------
-# BILATERAL EYE GAZE ANALYSIS (Reduces glasses false positives)
+# BILATERAL EYE GAZE ANALYSIS (Reduces glasses & normal reading false positives)
 # --------------------------------------------------
 def _single_eye_ratio(landmarks, outer_idx, inner_idx, iris_idx):
     p_a = landmarks[outer_idx].x
@@ -340,9 +460,14 @@ def _single_eye_ratio(landmarks, outer_idx, inner_idx, iris_idx):
     return (landmarks[iris_idx].x - left_x) / eye_width
 
 
-def analyze_eye_gaze(landmarks, left_threshold=None, right_threshold=None):
+def analyze_eye_gaze(landmarks, left_threshold=None, right_threshold=None, calibrated_bounds=None):
     g_left = left_threshold if left_threshold is not None else Config.PROCTORING_SETTINGS["gaze_left"]
     g_right = right_threshold if right_threshold is not None else Config.PROCTORING_SETTINGS["gaze_right"]
+
+    if isinstance(calibrated_bounds, dict) and "min" in calibrated_bounds and "max" in calibrated_bounds:
+        margin = float(getattr(Config, "GAZE_CALIBRATION_MARGIN", 0.08))
+        g_left = max(0.05, min(g_left, float(calibrated_bounds["min"]) - margin))
+        g_right = min(0.95, max(g_right, float(calibrated_bounds["max"]) + margin))
 
     ratios = []
     # Left iris (468 between 33 and 133) + Right iris (473 between 362 and 263)
@@ -667,7 +792,7 @@ def _haar_detect_faces(frame):
 # --------------------------------------------------
 # SINGLE-PASS FACE ANALYSIS (HEAD + BILATERAL GAZE + ALIGNED CROP)
 # --------------------------------------------------
-def analyze_face(frame, return_crop=False):
+def analyze_face(frame, return_crop=False, baseline=None):
     if not Config.ENABLE_FACE_ANALYSIS:
         return {
             "faces": 1,
@@ -678,6 +803,7 @@ def analyze_face(frame, return_crop=False):
             "gaze_event": None,
             "event": None,
             "face_crop": None,
+            "metrics": None,
         }
 
     frame = normalize_frame(frame)
@@ -698,6 +824,7 @@ def analyze_face(frame, return_crop=False):
                 "gaze": "NONE",
                 "gaze_event": None,
                 "face_crop": None,
+                "metrics": None,
             }
 
         num_faces = len(multi_landmarks)
@@ -711,12 +838,26 @@ def analyze_face(frame, return_crop=False):
                 "gaze": "NONE",
                 "gaze_event": None,
                 "face_crop": None,
+                "metrics": None,
             }
 
         landmarks = multi_landmarks[0].landmark
-        head_direction, head_event = analyze_head_direction(landmarks)
-        pitch_direction, pitch_event = analyze_head_pitch(landmarks, frame_shape=frame.shape)
-        gaze_direction, gaze_event = analyze_eye_gaze(landmarks)
+        base = baseline if isinstance(baseline, dict) else {}
+        metrics = extract_pose_metrics(landmarks, frame_shape=frame.shape)
+        head_direction, head_event = analyze_head_direction(
+            landmarks,
+            baseline_yaw=base.get("yaw", 0.0),
+        )
+        pitch_direction, pitch_event = analyze_head_pitch(
+            landmarks,
+            frame_shape=frame.shape,
+            baseline_pitch_ratio=base.get("pitch_ratio"),
+            baseline_pitch_deg=base.get("pitch_deg", 0.0),
+        )
+        gaze_direction, gaze_event = analyze_eye_gaze(
+            landmarks,
+            calibrated_bounds=base.get("gaze_bounds"),
+        )
         event = head_event or pitch_event or gaze_event
         face_crop = _align_and_crop_face(frame, landmarks) if return_crop else None
 
@@ -729,6 +870,7 @@ def analyze_face(frame, return_crop=False):
             "gaze_event": gaze_event,
             "event": event,
             "face_crop": face_crop,
+            "metrics": metrics,
         }
 
     # OpenCV Haar Cascade fallback when MediaPipe is not installed
@@ -744,6 +886,7 @@ def analyze_face(frame, return_crop=False):
             "gaze": "NONE",
             "gaze_event": None,
             "face_crop": None,
+            "metrics": None,
         }
     if num_faces > 1:
         return {
@@ -755,6 +898,7 @@ def analyze_face(frame, return_crop=False):
             "gaze": "NONE",
             "gaze_event": None,
             "face_crop": None,
+            "metrics": None,
         }
 
     x, y, bw, bh = haar_faces[0]
@@ -768,6 +912,7 @@ def analyze_face(frame, return_crop=False):
         "gaze_event": None,
         "event": None,
         "face_crop": crop,
+        "metrics": None,
     }
 
 

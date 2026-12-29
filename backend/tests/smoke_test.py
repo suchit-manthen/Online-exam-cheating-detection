@@ -22,6 +22,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from app import create_app
+from config import Config
 from db.connection import db_cursor
 from services import proctoring_service as ps
 from services.auth_service import AuthError, create_access_token, decode_access_token
@@ -50,27 +51,32 @@ def _make_dummy_jpeg_data_uri(width=640, height=480):
 class ScoringAndExamServiceTests(unittest.TestCase):
     def test_warning_thresholds(self):
         self.assertIsNone(compute_warning_level(0))
-        self.assertIsNone(compute_warning_level(4))
-        self.assertEqual(compute_warning_level(5), "WARNING")
-        self.assertEqual(compute_warning_level(7), "WARNING")
-        self.assertEqual(compute_warning_level(8), "WARNING_YELLOW")
-        self.assertEqual(compute_warning_level(11), "WARNING_YELLOW")
-        self.assertEqual(compute_warning_level(12), "FINAL_WARNING")
-        self.assertEqual(compute_warning_level(14), "FINAL_WARNING")
-        self.assertIsNone(compute_warning_level(15))
+        self.assertIsNone(compute_warning_level(9))
+        self.assertEqual(compute_warning_level(10), "WARNING")
+        self.assertEqual(compute_warning_level(17), "WARNING")
+        self.assertEqual(compute_warning_level(18), "WARNING_YELLOW")
+        self.assertEqual(compute_warning_level(23), "WARNING_YELLOW")
+        self.assertEqual(compute_warning_level(24), "FINAL_WARNING")
+        self.assertEqual(compute_warning_level(29), "FINAL_WARNING")
+        self.assertIsNone(compute_warning_level(30))
 
     def test_repeat_termination_and_flagged_status(self):
-        reason = check_termination_reason(10, {"PHONE_DETECTED": 2})
+        phone_limit = Config.PHONE_REPEAT_LIMIT
+        reason = check_termination_reason(10, {"PHONE_DETECTED": phone_limit})
         self.assertIsNotNone(reason)
         self.assertIn("Phone Detected", reason)
 
-        reason_mf = check_termination_reason(12, {"MULTIPLE_FACES": 2})
+        mf_limit = Config.MULTIPLE_FACES_REPEAT_LIMIT
+        reason_mf = check_termination_reason(12, {"MULTIPLE_FACES": mf_limit})
         self.assertIsNotNone(reason_mf)
         self.assertIn("Multiple Faces", reason_mf)
 
-        status, _ = compute_final_status(8, {"NO_FACE": 4})
+        status_mid, _ = compute_final_status(13, {"LOOKING_LEFT": 6, "GAZE_LEFT": 1})
+        self.assertEqual(status_mid, "COMPLETED")
+
+        status, _ = compute_final_status(18, {"NO_FACE": 9})
         self.assertEqual(status, "FLAGGED")
-        self.assertIn("Flagged", summarize_attempt_reason("FLAGGED", 8, {"NO_FACE": 4}))
+        self.assertIn("Flagged", summarize_attempt_reason("FLAGGED", 18, {"NO_FACE": 9}))
 
         status_ok, _ = compute_final_status(0, {})
         self.assertEqual(status_ok, "COMPLETED")
@@ -290,15 +296,17 @@ class ProctoringStateMachineTests(unittest.TestCase):
         face_head = {"faces": 1, "direction": "RIGHT", "gaze": "RIGHT", "gaze_event": "GAZE_RIGHT", "event": "LOOKING_RIGHT", "face_crop": None}
         face_multi = {"faces": 2, "direction": "MULTIPLE", "gaze": "NONE", "gaze_event": None, "event": "MULTIPLE_FACES", "face_crop": None}
 
-        # Balanced profile uses hysteresis + deduplicates head & gaze on the same frame
+        # Balanced profile uses wall-clock dwell + hysteresis & deduplicates head & gaze
         responses, logged = self._run_sequence([
             (100.0, True, face_gaze),
-            (101.0, True, face_gaze),
-            (102.0, False, face_gaze),
-            (103.0, False, face_head),
-            (104.0, False, face_head),
-            (105.0, False, face_multi),
-            (106.0, False, face_multi),
+            (102.0, True, face_gaze),
+            (104.0, False, face_gaze),
+            (106.5, False, face_gaze),
+            (108.0, False, face_head),
+            (110.5, False, face_head),
+            (113.5, False, face_head),
+            (115.0, False, face_multi),
+            (116.5, False, face_multi),
         ])
         event_names = [e[0] for e in logged]
         self.assertIn("PHONE_DETECTED", event_names)
@@ -307,14 +315,14 @@ class ProctoringStateMachineTests(unittest.TestCase):
         self.assertNotIn("GAZE_RIGHT", event_names)  # Deduplicated while head is turned right
         self.assertIn("MULTIPLE_FACES", event_names)
         self.assertEqual(responses[1]["confirmed_event"], "PHONE_DETECTED")
-        self.assertEqual(responses[6]["confirmed_event"], "MULTIPLE_FACES")
+        self.assertEqual(responses[8]["confirmed_event"], "MULTIPLE_FACES")
 
     def test_no_face_logging(self):
         no_face = {"faces": 0, "direction": "NONE", "gaze": "NONE", "gaze_event": None, "event": "NO_FACE", "face_crop": None}
         _, logged = self._run_sequence([
             (100.0, False, no_face),
-            (101.5, False, no_face),
             (103.0, False, no_face),
+            (106.5, False, no_face),
         ])
         self.assertEqual([e[0] for e in logged], ["NO_FACE"])
 
@@ -351,7 +359,7 @@ class ProctoringStateMachineTests(unittest.TestCase):
         self.assertEqual(label_ok, "CENTER")
         self.assertIsNone(evt_ok)
 
-        label_down, evt_down = analyze_head_pitch(_make_face(0.65), frame_shape=None)
+        label_down, evt_down = analyze_head_pitch(_make_face(0.66), frame_shape=None)
         self.assertEqual(label_down, "DOWN")
         self.assertEqual(evt_down, "LOOKING_DOWN")
 
@@ -367,10 +375,11 @@ class ProctoringStateMachineTests(unittest.TestCase):
         }
         responses, logged = self._run_sequence([
             (300.0, False, face_down),
-            (301.0, False, face_down),
+            (302.5, False, face_down),
+            (305.5, False, face_down),
         ])
         self.assertEqual([e[0] for e in logged], ["LOOKING_DOWN"])
-        self.assertEqual(responses[1]["confirmed_event"], "LOOKING_DOWN")
+        self.assertEqual(responses[2]["confirmed_event"], "LOOKING_DOWN")
 
     def test_identity_mismatch_warning_preserved_then_terminated(self):
         ref = [1.0, 0.0, 0.0]

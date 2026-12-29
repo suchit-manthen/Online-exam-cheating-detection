@@ -1309,3 +1309,185 @@ class TestFinalPolishSecurityFixes:
         assert phone_mod._ensure_yolo_locked() is True
         assert attempts["count"] == 2
 
+    def test_threshold_30_and_all_webcam_events_capture_snapshots(self):
+        assert Config.TERMINATION_SCORE_THRESHOLD == 30
+        assert check_termination_reason(29, {}) is None
+        reason = check_termination_reason(30, {})
+        assert reason is not None and "30/30" in reason
+
+        expected_snapshot_events = {
+            "PHONE_DETECTED",
+            "MULTIPLE_FACES",
+            "IDENTITY_MISMATCH_WARNING",
+            "FACE_MISMATCH",
+            "NO_FACE",
+            "LOOKING_LEFT",
+            "LOOKING_RIGHT",
+            "LOOKING_DOWN",
+            "GAZE_LEFT",
+            "GAZE_RIGHT",
+        }
+        assert expected_snapshot_events.issubset(ps.HIGH_SEVERITY_EVIDENCE_EVENTS)
+
+        frame = np.full((120, 160, 3), 100, dtype=np.uint8)
+        ps.state_store.clear_attempt(99901)
+        try:
+            for event_type in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN", "GAZE_LEFT", "GAZE_RIGHT", "NO_FACE"):
+                url = ps._capture_evidence(99901, event_type, frame, now=1000.0)
+                assert url is not None and url.startswith("data:image/")
+        finally:
+            ps.state_store.clear_attempt(99901)
+
+    def test_soft_behavioral_events_never_auto_terminate(self):
+        soft_counts = {"LOOKING_LEFT": 12, "LOOKING_RIGHT": 6, "GAZE_LEFT": 8, "NO_FACE": 4}
+        # Even at 52 total points, soft-only signals flag for human review rather than auto-terminating
+        assert check_termination_reason(52, soft_counts, threshold=30) is None
+        status, reason = compute_final_status(52, soft_counts, threshold=30)
+        assert status == "FLAGGED"
+        assert reason is None
+
+        # Even with 1 minor hard event (+3 pts) + 40 soft pts, hard_score=3 < 30 must not auto-terminate
+        mixed_counts = {"TAB_SWITCH": 1, "LOOKING_LEFT": 20}
+        assert check_termination_reason(43, mixed_counts, threshold=30, hard_score=3) is None
+        status_mixed, _ = compute_final_status(43, mixed_counts, threshold=30, hard_score=3)
+        assert status_mixed == "FLAGGED"
+
+        # Hard violations reaching threshold (or repeat hard rules) MUST auto-terminate
+        hard_reason = check_termination_reason(30, {"TAB_SWITCH": 10}, threshold=30, hard_score=30)
+        assert hard_reason is not None and "30/30" in hard_reason
+        phone_reason = check_termination_reason(
+            10, {"PHONE_DETECTED": Config.PHONE_REPEAT_LIMIT}, threshold=30, hard_score=10
+        )
+        assert phone_reason is not None and "Phone Detected" in phone_reason
+
+    def test_dwell_time_filters_brief_fidgets_and_hand_scratches(self, monkeypatch):
+        aid = 99902
+        frame = np.full((120, 160, 3), 90, dtype=np.uint8)
+        logged = []
+
+        def fake_log(evt, attempt_id, evidence_url=None, details=None):
+            logged.append((evt, details))
+            return {"status": None, "warning": None, "cheating_score": len(logged) * 2}
+
+        clock = {"t": 2000.0}
+        monkeypatch.setattr(ps.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(ps, "flush_attempt_telemetry", lambda *a, **k: None)
+        monkeypatch.setattr(ps, "get_face_embedding", lambda *a, **k: None)
+        monkeypatch.setattr(ps, "detect_phone", lambda *a, **k: False)
+        monkeypatch.setattr(ps, "log_event_and_evaluate", fake_log)
+        monkeypatch.setattr(ps, "evaluate_attempt", lambda *a, **k: {"status": None, "warning": None})
+
+        no_face = {"faces": 0, "direction": "NONE", "gaze": "NONE", "gaze_event": None, "event": "NO_FACE", "face_crop": None}
+        center = {"faces": 1, "direction": "CENTER", "gaze": "CENTER", "gaze_event": None, "event": None, "face_crop": None}
+        look_left = {"faces": 1, "direction": "LEFT", "gaze": "CENTER", "gaze_event": None, "event": "LOOKING_LEFT", "face_crop": None}
+
+        ps.state_store.clear_attempt(aid)
+        try:
+            # Brief 2.5s hand scratch (NO_FACE for 3 frames over 2.5s < 4.0s dwell) -> ignored!
+            monkeypatch.setattr(ps, "analyze_face", lambda *a, **k: no_face)
+            for dt in (0.0, 1.2, 2.5):
+                clock["t"] = 2000.0 + dt
+                ps.process_frame(aid, frame)
+            assert logged == []
+
+            # Return to centered face -> resets dwell timer
+            monkeypatch.setattr(ps, "analyze_face", lambda *a, **k: center)
+            clock["t"] = 2004.5
+            ps.process_frame(aid, frame)
+
+            # Brief 1.5s head turn (< 3.0s dwell) -> ignored!
+            monkeypatch.setattr(ps, "analyze_face", lambda *a, **k: look_left)
+            for dt in (0.0, 1.5):
+                clock["t"] = 2010.0 + dt
+                ps.process_frame(aid, frame)
+            assert logged == []
+
+            # Sustained head turn reaching >= 3.0s dwell -> logged with dwell_seconds & soft_window_count!
+            clock["t"] = 2013.5
+            ps.process_frame(aid, frame)
+            assert len(logged) == 1
+            assert logged[0][0] == "LOOKING_LEFT"
+            assert logged[0][1]["dwell_seconds"] >= 3.0
+            assert logged[0][1]["soft_window_count"] == 1
+        finally:
+            ps.state_store.clear_attempt(aid)
+
+    def test_ui_active_suppresses_gaze_and_calibrated_bounds_prevent_false_positives(self, monkeypatch):
+        aid = 99903
+        frame = np.full((120, 160, 3), 90, dtype=np.uint8)
+        logged = []
+
+        def fake_log(evt, attempt_id, evidence_url=None, details=None):
+            logged.append((evt, details))
+            return {"status": None, "warning": None, "cheating_score": len(logged)}
+
+        clock = {"t": 3000.0}
+        monkeypatch.setattr(ps.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(ps, "flush_attempt_telemetry", lambda *a, **k: None)
+        monkeypatch.setattr(ps, "get_face_embedding", lambda *a, **k: None)
+        monkeypatch.setattr(ps, "detect_phone", lambda *a, **k: False)
+        monkeypatch.setattr(ps, "log_event_and_evaluate", fake_log)
+        monkeypatch.setattr(ps, "evaluate_attempt", lambda *a, **k: {"status": None, "warning": None})
+
+        gaze_left = {
+            "faces": 1,
+            "direction": "CENTER",
+            "gaze": "LEFT",
+            "gaze_event": "GAZE_LEFT",
+            "event": "GAZE_LEFT",
+            "face_crop": None,
+        }
+        monkeypatch.setattr(ps, "analyze_face", lambda *a, **k: gaze_left)
+
+        ps.state_store.clear_attempt(aid)
+        try:
+            # While student is actively moving mouse/clicking options (ui_active=True), gaze is suppressed
+            for dt in (0.0, 2.0, 4.0, 6.5, 9.0):
+                clock["t"] = 3000.0 + dt
+                ps.process_frame(aid, frame, ui_active=True)
+            assert logged == []
+
+            # When idle (ui_active=False) and staring continuously off-screen >= 4.5s -> logged!
+            for dt in (0.0, 1.5, 3.0, 5.0):
+                clock["t"] = 3020.0 + dt
+                ps.process_frame(aid, frame, ui_active=False)
+            assert len(logged) == 1
+            assert logged[0][0] == "GAZE_LEFT"
+            assert logged[0][1]["dwell_seconds"] >= 4.5
+        finally:
+            ps.state_store.clear_attempt(aid)
+
+        # Calibrated screen-edge gaze bounds prevent flagging normal reading near left edge
+        lms = _make_fake_landmarks()
+        # Position left/right irises at ratio ~0.22 (would trigger default <0.25 without calibration)
+        lms[468].x = lms[33].x + 0.22 * (lms[133].x - lms[33].x)
+        lms[473].x = lms[362].x + 0.22 * (lms[263].x - lms[362].x)
+        assert face_mod.analyze_eye_gaze(lms)[1] == "GAZE_LEFT"
+        assert face_mod.analyze_eye_gaze(lms, calibrated_bounds={"min": 0.22, "max": 0.78}) == ("CENTER", None)
+
+    def test_personal_baseline_and_clamped_ema_adaptation(self):
+        # Off-center camera / resting posture (+0.10 yaw) is calibrated out by baseline_yaw
+        lms = _make_fake_landmarks(nose_shift_x=0.06)
+        lms[234].x = 0.25
+        lms[454].x = 0.75
+        # Raw offset = (0.60 - 0.50) / 0.50 = 0.20 > 0.17 balanced threshold -> triggers without baseline
+        lms[1].x = 0.60
+        assert face_mod.analyze_head_direction(lms, baseline_yaw=0.0)[1] == "LOOKING_LEFT"
+        assert face_mod.analyze_head_direction(lms, baseline_yaw=0.10) == ("CENTER", None)
+
+        # EMA updates smoothly during clean frames and stays clamped to safe anatomical bounds
+        aid = 99904
+        ps.state_store.clear_attempt(aid)
+        try:
+            ps.set_attempt_baseline(aid, {"yaw": 0.0, "pitch_ratio": 0.48, "pitch_deg": 0.0})
+            for _ in range(200):
+                ps._update_baseline_ema(aid, {"yaw_offset": 0.45, "pitch_ratio": 0.75, "pitch_deg": 35.0})
+            adapted = ps.get_attempt_baseline(aid)
+            assert adapted["yaw"] <= face_mod.BASELINE_YAW_CLAMP
+            assert adapted["pitch_ratio"] <= face_mod.BASELINE_PITCH_RATIO_MAX
+            assert adapted["pitch_deg"] <= face_mod.BASELINE_PITCH_DEG_CLAMP
+        finally:
+            ps.state_store.clear_attempt(aid)
+
+
+

@@ -43,5 +43,8 @@ def analyze_frame():
         })
 
     frame = decode_base64_image(payload.image)
-    response = process_frame(payload.attempt_id, frame)
+    try:
+        response = process_frame(payload.attempt_id, frame, ui_active=payload.ui_active)
+    except TypeError:
+        response = process_frame(payload.attempt_id, frame)
     return jsonify(response)

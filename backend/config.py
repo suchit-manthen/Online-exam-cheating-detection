@@ -38,20 +38,23 @@ def _parse_float(value, default):
 PROCTORING_PROFILES = {
     "relaxed": {
         "no_face_consecutive": 4,
+        "no_face_min_dwell_seconds": 6.0,
         "no_face_cooldown": 10,
         "multiple_faces_consecutive": 3,
         "multiple_faces_cooldown": 10,
         "phone_confidence": 0.55,
         "phone_consecutive": 2,
         "phone_cooldown": 10,
-        "head_yaw_threshold": 0.26,
+        "head_yaw_threshold": 0.21,
         "head_pitch_down_deg": 24.0,
         "head_pitch_ratio_threshold": 0.72,
         "head_consecutive": 3,
+        "head_min_dwell_seconds": 5.0,
         "head_cooldown": 10,
-        "gaze_left": 0.27,
-        "gaze_right": 0.73,
+        "gaze_left": 0.21,
+        "gaze_right": 0.79,
         "gaze_consecutive": 4,
+        "gaze_min_dwell_seconds": 6.0,
         "gaze_cooldown": 10,
         "identity_match_threshold": 0.46,
         "identity_hard_mismatch_threshold": 0.60,
@@ -62,20 +65,23 @@ PROCTORING_PROFILES = {
     },
     "balanced": {
         "no_face_consecutive": 3,
+        "no_face_min_dwell_seconds": 4.0,
         "no_face_cooldown": 8,
         "multiple_faces_consecutive": 2,
         "multiple_faces_cooldown": 8,
         "phone_confidence": 0.45,
         "phone_consecutive": 2,
         "phone_cooldown": 8,
-        "head_yaw_threshold": 0.22,
+        "head_yaw_threshold": 0.17,
         "head_pitch_down_deg": 20.0,
         "head_pitch_ratio_threshold": 0.67,
         "head_consecutive": 2,
+        "head_min_dwell_seconds": 3.0,
         "head_cooldown": 8,
-        "gaze_left": 0.30,
-        "gaze_right": 0.70,
+        "gaze_left": 0.25,
+        "gaze_right": 0.75,
         "gaze_consecutive": 3,
+        "gaze_min_dwell_seconds": 4.5,
         "gaze_cooldown": 8,
         "identity_match_threshold": 0.42,
         "identity_hard_mismatch_threshold": 0.56,
@@ -86,20 +92,23 @@ PROCTORING_PROFILES = {
     },
     "strict": {
         "no_face_consecutive": 2,
+        "no_face_min_dwell_seconds": 3.0,
         "no_face_cooldown": 6,
         "multiple_faces_consecutive": 1,
         "multiple_faces_cooldown": 6,
         "phone_confidence": 0.35,
         "phone_consecutive": 1,
         "phone_cooldown": 6,
-        "head_yaw_threshold": 0.18,
-        "head_pitch_down_deg": 16.0,
-        "head_pitch_ratio_threshold": 0.62,
-        "head_consecutive": 1,
+        "head_yaw_threshold": 0.14,
+        "head_pitch_down_deg": 17.0,
+        "head_pitch_ratio_threshold": 0.63,
+        "head_consecutive": 2,
+        "head_min_dwell_seconds": 2.0,
         "head_cooldown": 6,
-        "gaze_left": 0.33,
-        "gaze_right": 0.67,
+        "gaze_left": 0.28,
+        "gaze_right": 0.72,
         "gaze_consecutive": 2,
+        "gaze_min_dwell_seconds": 3.0,
         "gaze_cooldown": 6,
         "identity_match_threshold": 0.38,
         "identity_hard_mismatch_threshold": 0.50,
@@ -213,7 +222,12 @@ class Config:
             _ACTIVE_PROFILE["identity_hard_mismatch_threshold"],
         ),
     }
-    TERMINATION_SCORE_THRESHOLD = _parse_int(os.environ.get("TERMINATION_SCORE_THRESHOLD"), 15)
+    WARNING_SCORE_THRESHOLD = _parse_int(os.environ.get("WARNING_SCORE_THRESHOLD"), 10)
+    FLAG_SCORE_THRESHOLD = _parse_int(os.environ.get("FLAG_SCORE_THRESHOLD"), 18)
+    FINAL_WARNING_SCORE_THRESHOLD = _parse_int(os.environ.get("FINAL_WARNING_SCORE_THRESHOLD"), 24)
+    TERMINATION_SCORE_THRESHOLD = _parse_int(os.environ.get("TERMINATION_SCORE_THRESHOLD"), 30)
+    PHONE_REPEAT_LIMIT = _parse_int(os.environ.get("PHONE_REPEAT_LIMIT"), 2)
+    MULTIPLE_FACES_REPEAT_LIMIT = _parse_int(os.environ.get("MULTIPLE_FACES_REPEAT_LIMIT"), 2)
     ABANDONED_TIMEOUT_MINUTES = _parse_int(os.environ.get("ABANDONED_TIMEOUT_MINUTES"), 5)
     EXAM_DEADLINE_GRACE_SECONDS = _parse_int(os.environ.get("EXAM_DEADLINE_GRACE_SECONDS"), 60)
     MAX_ATTEMPTS_PER_EXAM = _parse_int(os.environ.get("MAX_ATTEMPTS_PER_EXAM"), 5)
@@ -222,8 +236,15 @@ class Config:
     )
     MAX_TELEMETRY_GAP_SECONDS = _parse_float(os.environ.get("MAX_TELEMETRY_GAP_SECONDS"), 90.0)
 
+    # Soft behavioral windowing, decay & personal baseline adaptation
+    SOFT_EVENT_WINDOW_SECONDS = _parse_int(os.environ.get("SOFT_EVENT_WINDOW_SECONDS"), 300)
+    SOFT_EVENT_DECAY_SECONDS = _parse_int(os.environ.get("SOFT_EVENT_DECAY_SECONDS"), 180)
+    SOFT_WINDOW_FLAG_COUNT = _parse_int(os.environ.get("SOFT_WINDOW_FLAG_COUNT"), 3)
+    BASELINE_EMA_ALPHA = _parse_float(os.environ.get("BASELINE_EMA_ALPHA"), 0.02)
+    GAZE_CALIBRATION_MARGIN = _parse_float(os.environ.get("GAZE_CALIBRATION_MARGIN"), 0.08)
+
     # Visual evidence snapshots (Phase 3)
-    MAX_EVIDENCE_SNAPSHOTS = _parse_int(os.environ.get("MAX_EVIDENCE_SNAPSHOTS"), 5)
+    MAX_EVIDENCE_SNAPSHOTS = _parse_int(os.environ.get("MAX_EVIDENCE_SNAPSHOTS"), 25)
     S3_BUCKET = os.environ.get("S3_BUCKET")
     S3_REGION = os.environ.get("S3_REGION", "auto")
     S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL")

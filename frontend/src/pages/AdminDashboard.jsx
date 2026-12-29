@@ -35,8 +35,21 @@ function createBlankQuestion() {
   return {
     uid: nextQuestionUid(),
     question: "",
+    question_type: "mcq_single",
+    points: 1,
     options: ["", "", "", ""],
     correct_index: 0,
+    correct_indices: [0],
+    expected_keywords: "",
+    case_sensitive: false,
+    rubric: "",
+    max_length: 2000,
+    instructions: "",
+    allowed_extensions: ".pdf, .txt, .py, .zip",
+    max_file_mb: 5,
+    language: "python",
+    starter_code: "",
+    test_cases: [],
   };
 }
 
@@ -46,6 +59,8 @@ function createDefaultExamForm() {
     title: "",
     description: "",
     duration_minutes: 30,
+    pool_size: "",
+    shuffle_options: false,
     questions: [createBlankQuestion()],
   };
 }
@@ -64,11 +79,11 @@ function formatDateTime(iso) {
 
 function RiskMeter({ score = 0 }) {
   const numericScore = Number(score || 0);
-  const pct = Math.min(100, Math.max(6, Math.round((numericScore / 15) * 100)));
+  const pct = Math.min(100, Math.max(6, Math.round((numericScore / 30) * 100)));
   let color = "var(--success)";
-  if (numericScore >= 15) color = "var(--danger)";
-  else if (numericScore >= 8) color = "#d97706";
-  else if (numericScore >= 5) color = "#ca8a04";
+  if (numericScore >= 30) color = "var(--danger)";
+  else if (numericScore >= 18) color = "#d97706";
+  else if (numericScore >= 10) color = "#ca8a04";
 
   return (
     <div className="risk-meter">
@@ -115,6 +130,8 @@ export default function AdminDashboard() {
   const [unfilteredTotal, setUnfilteredTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [filter, setFilter] = useState("ALL");
+  const [pendingGradingOnly, setPendingGradingOnly] = useState(false);
+  const [pendingGradingCount, setPendingGradingCount] = useState(0);
   const [searchTerm, setSearchTerm] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
 
@@ -161,6 +178,9 @@ export default function AdminDashboard() {
         });
         if (filter !== "ALL") {
           params.set("status", filter);
+        }
+        if (pendingGradingOnly) {
+          params.set("grading_status", "pending_review");
         }
         if (debouncedSearch) {
           params.set("search", debouncedSearch);
@@ -221,7 +241,11 @@ export default function AdminDashboard() {
         setTotalCount(parsedTotal);
 
         const hasFullDatasetInSinglePage =
-          filter === "ALL" && !debouncedSearch && page === 1 && parsedTotal <= rows.length;
+          filter === "ALL" &&
+          !pendingGradingOnly &&
+          !debouncedSearch &&
+          page === 1 &&
+          parsedTotal <= rows.length;
 
         if (hasFullDatasetInSinglePage) {
           setSummaryAttempts(rows);
@@ -272,8 +296,23 @@ export default function AdminDashboard() {
         }
       }
     },
-    [page, filter, debouncedSearch, navigate]
+    [page, filter, pendingGradingOnly, debouncedSearch, navigate]
   );
+
+  const fetchPendingGrading = useCallback(async () => {
+    try {
+      const data = await apiRequest("/admin/grading/pending", {
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+      if (typeof data?.total === "number") {
+        setPendingGradingCount(data.total);
+      } else if (Array.isArray(data?.pending)) {
+        setPendingGradingCount(data.pending.length);
+      }
+    } catch {
+      // Non-critical badge count; ignore if unavailable
+    }
+  }, [navigate]);
 
   const fetchExams = useCallback(async () => {
     try {
@@ -304,7 +343,8 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     fetchExams();
-  }, [fetchExams]);
+    fetchPendingGrading();
+  }, [fetchExams, fetchPendingGrading]);
 
   // Question Builder helpers
   const handleResetBuilder = () => {
@@ -333,6 +373,28 @@ export default function AdminDashboard() {
     setExamForm((prev) => ({
       ...prev,
       questions: prev.questions.map((q) => (q.uid === uid ? { ...q, question: value } : q)),
+    }));
+  };
+
+  const handleQuestionFieldChange = (uid, field, value) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => (q.uid === uid ? { ...q, [field]: value } : q)),
+    }));
+  };
+
+  const handleToggleCorrectIndex = (uid, optIdx) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid) return q;
+        const current = Array.isArray(q.correct_indices) ? q.correct_indices : [];
+        const exists = current.includes(optIdx);
+        const next = exists
+          ? current.filter((i) => i !== optIdx)
+          : [...current, optIdx].sort((a, b) => a - b);
+        return { ...q, correct_indices: next };
+      }),
     }));
   };
 
@@ -376,7 +438,15 @@ export default function AdminDashboard() {
         let nextCorrect = q.correct_index;
         if (q.correct_index === optIdx) nextCorrect = 0;
         else if (q.correct_index > optIdx) nextCorrect = q.correct_index - 1;
-        return { ...q, options: nextOptions, correct_index: nextCorrect };
+        const nextIndices = (Array.isArray(q.correct_indices) ? q.correct_indices : [])
+          .filter((idx) => idx !== optIdx)
+          .map((idx) => (idx > optIdx ? idx - 1 : idx));
+        return {
+          ...q,
+          options: nextOptions,
+          correct_index: nextCorrect,
+          correct_indices: nextIndices.length > 0 ? nextIndices : [0],
+        };
       }),
     }));
   };
@@ -398,6 +468,8 @@ export default function AdminDashboard() {
       const mappedQuestions =
         rawQuestions.length > 0
           ? rawQuestions.map((q) => {
+              const qType = q.question_type || "mcq_single";
+              const meta = q.metadata || {};
               const rawOpts = Array.isArray(q.options) ? q.options.map((o) => String(o)) : [];
               const paddedOpts =
                 rawOpts.length >= MIN_OPTIONS
@@ -407,11 +479,29 @@ export default function AdminDashboard() {
                 0,
                 Math.min(paddedOpts.length - 1, Number(q.correct_index) || 0)
               );
+              const rawMulti = Array.isArray(meta.correct_indices) ? meta.correct_indices : [0];
               return {
                 uid: nextQuestionUid(),
                 question: String(q.question || q.prompt || ""),
+                question_type: qType,
+                points: Number(q.points ?? 1),
                 options: paddedOpts,
                 correct_index: safeCorrect,
+                correct_indices: rawMulti,
+                expected_keywords: Array.isArray(meta.expected_keywords)
+                  ? meta.expected_keywords.join(", ")
+                  : "",
+                case_sensitive: Boolean(meta.case_sensitive),
+                rubric: String(meta.rubric || ""),
+                max_length: Number(meta.max_length || 2000),
+                instructions: String(meta.instructions || ""),
+                allowed_extensions: Array.isArray(meta.allowed_extensions)
+                  ? meta.allowed_extensions.join(", ")
+                  : ".pdf, .txt, .py, .zip",
+                max_file_mb: Number(meta.max_file_mb || 5),
+                language: String(meta.language || "python"),
+                starter_code: String(meta.starter_code || ""),
+                test_cases: Array.isArray(meta.test_cases) ? meta.test_cases : [],
               };
             })
           : [createBlankQuestion()];
@@ -422,6 +512,8 @@ export default function AdminDashboard() {
         title: String(detail.title || ""),
         description: String(detail.description || ""),
         duration_minutes: Math.max(1, Math.round((Number(detail.duration_seconds) || 1800) / 60)),
+        pool_size: detail.pool_size !== null && detail.pool_size !== undefined ? String(detail.pool_size) : "",
+        shuffle_options: Boolean(detail.shuffle_options),
         questions: mappedQuestions,
       });
 
@@ -462,6 +554,15 @@ export default function AdminDashboard() {
       throw new Error("Duration must be between 1 and 240 minutes.");
     }
 
+    let poolSize = null;
+    if (String(examForm.pool_size || "").trim() !== "") {
+      const parsedPool = Number(examForm.pool_size);
+      if (!Number.isInteger(parsedPool) || parsedPool < 1) {
+        throw new Error("Question pool size must be a positive whole number.");
+      }
+      poolSize = parsedPool;
+    }
+
     if (!examForm.questions.length) {
       throw new Error("At least one question is required.");
     }
@@ -472,37 +573,129 @@ export default function AdminDashboard() {
         throw new Error(`Question ${qIdx + 1}: question prompt is required.`);
       }
 
-      const indexedOpts = q.options
-        .map((opt, idx) => ({ text: opt.trim(), idx }))
-        .filter((item) => item.text.length > 0);
-
-      if (indexedOpts.length < MIN_OPTIONS) {
-        throw new Error(`Question ${qIdx + 1}: please provide at least 2 non-empty options.`);
+      const qType = q.question_type || "mcq_single";
+      const pts = Number(q.points ?? 1);
+      if (!Number.isInteger(pts) || pts < 1 || pts > 1000) {
+        throw new Error(`Question ${qIdx + 1}: points must be a whole number between 1 and 1000.`);
       }
 
-      const mappedCorrectIndex = indexedOpts.findIndex(
-        (item) => item.idx === Number(q.correct_index)
-      );
-      if (mappedCorrectIndex === -1) {
-        throw new Error(
-          `Question ${qIdx + 1}: the option marked as the correct answer cannot be blank.`
+      if (qType === "mcq_single") {
+        const indexedOpts = q.options
+          .map((opt, idx) => ({ text: opt.trim(), idx }))
+          .filter((item) => item.text.length > 0);
+
+        if (indexedOpts.length < MIN_OPTIONS) {
+          throw new Error(`Question ${qIdx + 1}: please provide at least 2 non-empty options.`);
+        }
+
+        const mappedCorrectIndex = indexedOpts.findIndex(
+          (item) => item.idx === Number(q.correct_index)
         );
+        if (mappedCorrectIndex === -1) {
+          throw new Error(
+            `Question ${qIdx + 1}: the option marked as the correct answer cannot be blank.`
+          );
+        }
+
+        return {
+          question: prompt,
+          question_type: "mcq_single",
+          points: pts,
+          options: indexedOpts.map((item) => item.text),
+          correct_index: mappedCorrectIndex,
+        };
+      }
+
+      if (qType === "mcq_multi") {
+        const indexedOpts = q.options
+          .map((opt, idx) => ({ text: opt.trim(), idx }))
+          .filter((item) => item.text.length > 0);
+
+        if (indexedOpts.length < MIN_OPTIONS) {
+          throw new Error(`Question ${qIdx + 1}: please provide at least 2 non-empty options.`);
+        }
+
+        const selectedIndices = Array.isArray(q.correct_indices) ? q.correct_indices : [];
+        const mappedIndices = indexedOpts
+          .map((item, newIdx) => (selectedIndices.includes(item.idx) ? newIdx : -1))
+          .filter((i) => i !== -1);
+
+        if (mappedIndices.length === 0) {
+          throw new Error(
+            `Question ${qIdx + 1}: select at least one non-blank option as correct.`
+          );
+        }
+
+        return {
+          question: prompt,
+          question_type: "mcq_multi",
+          points: pts,
+          options: indexedOpts.map((item) => item.text),
+          metadata: { correct_indices: mappedIndices },
+        };
+      }
+
+      if (qType === "short_answer") {
+        const keywords = String(q.expected_keywords || "")
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean);
+        return {
+          question: prompt,
+          question_type: "short_answer",
+          points: pts,
+          metadata: {
+            expected_keywords: keywords,
+            case_sensitive: Boolean(q.case_sensitive),
+            rubric: String(q.rubric || "").trim(),
+            max_length: Number(q.max_length || 2000),
+          },
+        };
+      }
+
+      if (qType === "exercise_upload") {
+        const exts = String(q.allowed_extensions || "")
+          .split(",")
+          .map((e) => e.trim())
+          .filter(Boolean);
+        return {
+          question: prompt,
+          question_type: "exercise_upload",
+          points: pts,
+          metadata: {
+            instructions: String(q.instructions || "").trim(),
+            allowed_extensions: exts,
+            max_file_mb: Number(q.max_file_mb || 5),
+          },
+        };
       }
 
       return {
         question: prompt,
-        options: indexedOpts.map((item) => item.text),
-        correct_index: mappedCorrectIndex,
+        question_type: "coding",
+        points: pts,
+        metadata: {
+          language: String(q.language || "python").trim() || "python",
+          starter_code: String(q.starter_code || ""),
+          test_cases: Array.isArray(q.test_cases) ? q.test_cases : [],
+        },
       };
     });
 
-    return {
+    const payload = {
       exam_id: cleanedId,
       title: cleanedTitle,
       description: examForm.description.trim(),
       duration_seconds: Math.round(mins * 60),
       questions: normalizedQuestions,
     };
+    if (poolSize !== null) {
+      payload.pool_size = poolSize;
+    }
+    if (examForm.shuffle_options) {
+      payload.shuffle_options = true;
+    }
+    return payload;
   };
 
   const persistExamPayload = async (payload, { isEdit, force = false }) => {
@@ -735,6 +928,7 @@ export default function AdminDashboard() {
               onClick={() => {
                 fetchAttempts({ forceSummary: true });
                 fetchExams();
+                fetchPendingGrading();
               }}
               disabled={refreshing}
             >
@@ -1066,9 +1260,47 @@ export default function AdminDashboard() {
                   />
                 </div>
 
+                <div className="exam-meta-grid">
+                  <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                    <label htmlFor="builder-exam-pool-size" className="form-label">
+                      Question Pool Size (optional)
+                    </label>
+                    <input
+                      id="builder-exam-pool-size"
+                      type="number"
+                      min={1}
+                      className="form-input mono"
+                      placeholder="All questions"
+                      value={examForm.pool_size}
+                      onChange={(e) =>
+                        setExamForm((prev) => ({ ...prev, pool_size: e.target.value }))
+                      }
+                    />
+                    <span className="form-hint">
+                      When set &lt; total questions, each attempt draws a deterministic subset.
+                    </span>
+                  </div>
+
+                  <div className="form-field" style={{ marginBlockEnd: 0, display: "flex", alignItems: "center" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", fontSize: "0.875rem", cursor: "pointer" }}>
+                      <input
+                        id="builder-exam-shuffle"
+                        type="checkbox"
+                        checked={Boolean(examForm.shuffle_options)}
+                        onChange={(e) =>
+                          setExamForm((prev) => ({ ...prev, shuffle_options: e.target.checked }))
+                        }
+                      />
+                      <span>Shuffle MCQ options per attempt</span>
+                    </label>
+                  </div>
+                </div>
+
                 {/* DYNAMIC QUESTIONS LIST */}
                 <div className="question-builder-list">
-                  {examForm.questions.map((q, qIdx) => (
+                  {examForm.questions.map((q, qIdx) => {
+                    const qType = q.question_type || "mcq_single";
+                    return (
                     <div key={q.uid} className="question-editor-card">
                       <div className="question-editor-header">
                         <h3 className="question-editor-title">
@@ -1076,17 +1308,50 @@ export default function AdminDashboard() {
                           <span>Question {qIdx + 1}</span>
                         </h3>
 
-                        {examForm.questions.length > 1 && (
-                          <button
-                            type="button"
-                            className="btn btn--danger-outline btn--sm"
-                            onClick={() => handleRemoveQuestion(q.uid)}
-                            aria-label={`Remove Question ${qIdx + 1}`}
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                          <select
+                            className="form-select"
+                            aria-label={`Question ${qIdx + 1} Type`}
+                            value={qType}
+                            onChange={(e) =>
+                              handleQuestionFieldChange(q.uid, "question_type", e.target.value)
+                            }
                           >
-                            <TrashIcon size={14} />
-                            <span>Remove Question</span>
-                          </button>
-                        )}
+                            <option value="mcq_single">Single Choice (MCQ)</option>
+                            <option value="mcq_multi">Multi-Select (MCQ)</option>
+                            <option value="short_answer">Short Answer</option>
+                            <option value="exercise_upload">Exercise Upload</option>
+                            <option value="coding">Coding (Schema Ready)</option>
+                          </select>
+
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8125rem" }}>
+                            <span>Pts:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={1000}
+                              className="form-input mono"
+                              style={{ width: 72, paddingBlock: "0.3rem" }}
+                              aria-label={`Question ${qIdx + 1} Points`}
+                              value={q.points ?? 1}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "points", Number(e.target.value))
+                              }
+                            />
+                          </label>
+
+                          {examForm.questions.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn btn--danger-outline btn--sm"
+                              onClick={() => handleRemoveQuestion(q.uid)}
+                              aria-label={`Remove Question ${qIdx + 1}`}
+                            >
+                              <TrashIcon size={14} />
+                              <span>Remove Question</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="form-field" style={{ marginBlockEnd: 0 }}>
@@ -1103,116 +1368,286 @@ export default function AdminDashboard() {
                         />
                       </div>
 
-                      <div className="option-editor-list" role="group" aria-label={`Question ${qIdx + 1} answer options`}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: "0.5rem",
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <span className="form-label">
-                            Answer Options (select the radio button next to the correct answer)
-                          </span>
-                          <span className="form-hint mono">
-                            Correct: Option {String.fromCharCode(65 + q.correct_index)}
-                          </span>
-                        </div>
-
-                        {q.options.map((opt, optIdx) => {
-                          const letter = String.fromCharCode(65 + optIdx);
-                          const isCorrect = Number(q.correct_index) === optIdx;
-                          return (
+                      {(qType === "mcq_single" || qType === "mcq_multi") && (
+                        <>
+                          <div className="option-editor-list" role="group" aria-label={`Question ${qIdx + 1} answer options`}>
                             <div
-                              key={`${q.uid}-opt-${optIdx}`}
-                              className={`option-editor-row ${isCorrect ? "option-editor-row--correct" : ""}`}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: "0.5rem",
+                                flexWrap: "wrap",
+                              }}
                             >
-                              <input
-                                type="radio"
-                                name={`correct-${q.uid}`}
-                                className="option-correct-radio"
-                                checked={isCorrect}
-                                onChange={() => handleCorrectIndexChange(q.uid, optIdx)}
-                                aria-label={`Mark Option ${letter} as correct answer for Question ${qIdx + 1}`}
-                                title={`Mark Option ${letter} as correct`}
-                              />
-                              <span className="option-letter-badge mono" aria-hidden="true">
-                                {letter}
+                              <span className="form-label">
+                                {qType === "mcq_multi"
+                                  ? "Answer Options (check all correct answers)"
+                                  : "Answer Options (select the radio button next to the correct answer)"}
                               </span>
-                              <input
-                                className="option-editor-input"
-                                placeholder={`Option ${letter}${isCorrect ? " (Correct Answer)" : ""}`}
-                                aria-label={`Question ${qIdx + 1} Option ${letter}`}
-                                value={opt}
-                                onChange={(e) => handleOptionChange(q.uid, optIdx, e.target.value)}
-                                required={optIdx < MIN_OPTIONS}
-                              />
-                              {q.options.length > MIN_OPTIONS && (
-                                <button
-                                  type="button"
-                                  className="btn btn--ghost btn--sm option-remove-btn"
-                                  onClick={() => handleRemoveOption(q.uid, optIdx)}
-                                  aria-label={`Remove Option ${letter} from Question ${qIdx + 1}`}
-                                  title={`Remove Option ${letter}`}
-                                >
-                                  <TrashIcon size={14} />
-                                </button>
-                              )}
+                              <span className="form-hint mono">
+                                {qType === "mcq_multi"
+                                  ? `Correct: ${(q.correct_indices || []).map((i) => String.fromCharCode(65 + i)).join(", ") || "None"}`
+                                  : `Correct: Option ${String.fromCharCode(65 + q.correct_index)}`}
+                              </span>
                             </div>
-                          );
-                        })}
-                      </div>
 
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "0.75rem",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        {q.options.length < MAX_OPTIONS ? (
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--sm"
-                            onClick={() => handleAddOption(q.uid)}
-                          >
-                            <PlusIcon size={14} />
-                            <span>Add Option ({q.options.length}/{MAX_OPTIONS})</span>
-                          </button>
-                        ) : (
-                          <span className="form-hint">Maximum of {MAX_OPTIONS} options reached.</span>
-                        )}
+                            {q.options.map((opt, optIdx) => {
+                              const letter = String.fromCharCode(65 + optIdx);
+                              const isCorrect =
+                                qType === "mcq_multi"
+                                  ? Array.isArray(q.correct_indices) && q.correct_indices.includes(optIdx)
+                                  : Number(q.correct_index) === optIdx;
+                              return (
+                                <div
+                                  key={`${q.uid}-opt-${optIdx}`}
+                                  className={`option-editor-row ${isCorrect ? "option-editor-row--correct" : ""}`}
+                                >
+                                  {qType === "mcq_multi" ? (
+                                    <input
+                                      type="checkbox"
+                                      className="option-correct-radio"
+                                      checked={isCorrect}
+                                      onChange={() => handleToggleCorrectIndex(q.uid, optIdx)}
+                                      aria-label={`Mark Option ${letter} as correct answer for Question ${qIdx + 1}`}
+                                      title={`Mark Option ${letter} as correct`}
+                                    />
+                                  ) : (
+                                    <input
+                                      type="radio"
+                                      name={`correct-${q.uid}`}
+                                      className="option-correct-radio"
+                                      checked={isCorrect}
+                                      onChange={() => handleCorrectIndexChange(q.uid, optIdx)}
+                                      aria-label={`Mark Option ${letter} as correct answer for Question ${qIdx + 1}`}
+                                      title={`Mark Option ${letter} as correct`}
+                                    />
+                                  )}
+                                  <span className="option-letter-badge mono" aria-hidden="true">
+                                    {letter}
+                                  </span>
+                                  <input
+                                    className="option-editor-input"
+                                    placeholder={`Option ${letter}${isCorrect ? " (Correct Answer)" : ""}`}
+                                    aria-label={`Question ${qIdx + 1} Option ${letter}`}
+                                    value={opt}
+                                    onChange={(e) => handleOptionChange(q.uid, optIdx, e.target.value)}
+                                    required={optIdx < MIN_OPTIONS}
+                                  />
+                                  {q.options.length > MIN_OPTIONS && (
+                                    <button
+                                      type="button"
+                                      className="btn btn--ghost btn--sm option-remove-btn"
+                                      onClick={() => handleRemoveOption(q.uid, optIdx)}
+                                      aria-label={`Remove Option ${letter} from Question ${qIdx + 1}`}
+                                      title={`Remove Option ${letter}`}
+                                    >
+                                      <TrashIcon size={14} />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
 
-                        <label
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "0.5rem",
-                            fontSize: "0.8125rem",
-                            color: "var(--text-secondary)",
-                          }}
-                        >
-                          <span>Correct Option:</span>
-                          <select
-                            className="form-select"
-                            aria-label={`Correct option for Question ${qIdx + 1}`}
-                            value={q.correct_index}
-                            onChange={(e) => handleCorrectIndexChange(q.uid, Number(e.target.value))}
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "0.75rem",
+                              flexWrap: "wrap",
+                            }}
                           >
-                            {q.options.map((_, idx) => (
-                              <option key={idx} value={idx}>
-                                Option {String.fromCharCode(65 + idx)}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
+                            {q.options.length < MAX_OPTIONS ? (
+                              <button
+                                type="button"
+                                className="btn btn--secondary btn--sm"
+                                onClick={() => handleAddOption(q.uid)}
+                              >
+                                <PlusIcon size={14} />
+                                <span>Add Option ({q.options.length}/{MAX_OPTIONS})</span>
+                              </button>
+                            ) : (
+                              <span className="form-hint">Maximum of {MAX_OPTIONS} options reached.</span>
+                            )}
+
+                            {qType === "mcq_single" && (
+                              <label
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "0.5rem",
+                                  fontSize: "0.8125rem",
+                                  color: "var(--text-secondary)",
+                                }}
+                              >
+                                <span>Correct Option:</span>
+                                <select
+                                  className="form-select"
+                                  aria-label={`Correct option for Question ${qIdx + 1}`}
+                                  value={q.correct_index}
+                                  onChange={(e) => handleCorrectIndexChange(q.uid, Number(e.target.value))}
+                                >
+                                  {q.options.map((_, idx) => (
+                                    <option key={idx} value={idx}>
+                                      Option {String.fromCharCode(65 + idx)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+                          </div>
+                        </>
+                      )}
+
+                      {qType === "short_answer" && (
+                        <div style={{ display: "grid", gap: "0.75rem" }}>
+                          <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                            <label htmlFor={`keywords-${q.uid}`} className="form-label">
+                              Expected Keywords (comma-separated; leave blank for manual grading)
+                            </label>
+                            <input
+                              id={`keywords-${q.uid}`}
+                              className="form-input"
+                              placeholder="e.g. idempotent, stateless, REST"
+                              value={q.expected_keywords || ""}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "expected_keywords", e.target.value)
+                              }
+                            />
+                          </div>
+                          <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                            <label htmlFor={`rubric-${q.uid}`} className="form-label">
+                              Grading Rubric (optional)
+                            </label>
+                            <textarea
+                              id={`rubric-${q.uid}`}
+                              className="form-textarea"
+                              rows={2}
+                              placeholder="Criteria for awarding partial or full credit..."
+                              value={q.rubric || ""}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "rubric", e.target.value)
+                              }
+                            />
+                          </div>
+                          <div style={{ display: "flex", gap: "1rem", alignItems: "center", flexWrap: "wrap" }}>
+                            <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8125rem" }}>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(q.case_sensitive)}
+                                onChange={(e) =>
+                                  handleQuestionFieldChange(q.uid, "case_sensitive", e.target.checked)
+                                }
+                              />
+                              <span>Case-sensitive keyword match</span>
+                            </label>
+                            <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8125rem" }}>
+                              <span>Max Length:</span>
+                              <input
+                                type="number"
+                                min={50}
+                                max={20000}
+                                className="form-input mono"
+                                style={{ width: 96, paddingBlock: "0.25rem" }}
+                                value={q.max_length || 2000}
+                                onChange={(e) =>
+                                  handleQuestionFieldChange(q.uid, "max_length", Number(e.target.value))
+                                }
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {qType === "exercise_upload" && (
+                        <div style={{ display: "grid", gap: "0.75rem" }}>
+                          <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                            <label htmlFor={`instructions-${q.uid}`} className="form-label">
+                              Exercise Instructions
+                            </label>
+                            <textarea
+                              id={`instructions-${q.uid}`}
+                              className="form-textarea"
+                              rows={2}
+                              placeholder="Describe deliverables and upload requirements..."
+                              value={q.instructions || ""}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "instructions", e.target.value)
+                              }
+                            />
+                          </div>
+                          <div className="exam-meta-grid">
+                            <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                              <label htmlFor={`exts-${q.uid}`} className="form-label">
+                                Allowed Extensions
+                              </label>
+                              <input
+                                id={`exts-${q.uid}`}
+                                className="form-input mono"
+                                placeholder=".pdf, .txt, .py, .zip"
+                                value={q.allowed_extensions || ""}
+                                onChange={(e) =>
+                                  handleQuestionFieldChange(q.uid, "allowed_extensions", e.target.value)
+                                }
+                              />
+                            </div>
+                            <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                              <label htmlFor={`maxmb-${q.uid}`} className="form-label">
+                                Max File Size (MB)
+                              </label>
+                              <input
+                                id={`maxmb-${q.uid}`}
+                                type="number"
+                                step="0.5"
+                                min={0.5}
+                                max={10}
+                                className="form-input mono"
+                                value={q.max_file_mb ?? 5}
+                                onChange={(e) =>
+                                  handleQuestionFieldChange(q.uid, "max_file_mb", Number(e.target.value))
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {qType === "coding" && (
+                        <div style={{ display: "grid", gap: "0.75rem" }}>
+                          <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                            <label htmlFor={`lang-${q.uid}`} className="form-label">
+                              Language
+                            </label>
+                            <input
+                              id={`lang-${q.uid}`}
+                              className="form-input mono"
+                              value={q.language || "python"}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "language", e.target.value)
+                              }
+                            />
+                          </div>
+                          <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                            <label htmlFor={`starter-${q.uid}`} className="form-label">
+                              Starter Code (optional)
+                            </label>
+                            <textarea
+                              id={`starter-${q.uid}`}
+                              className="form-textarea mono"
+                              rows={3}
+                              value={q.starter_code || ""}
+                              onChange={(e) =>
+                                handleQuestionFieldChange(q.uid, "starter_code", e.target.value)
+                              }
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
 
                 <div
@@ -1276,6 +1711,18 @@ export default function AdminDashboard() {
                     <span className="filter-count mono">{counts[opt]}</span>
                   </button>
                 ))}
+                <button
+                  type="button"
+                  className={`filter-tab ${pendingGradingOnly ? "filter-tab--active" : ""}`}
+                  aria-pressed={pendingGradingOnly}
+                  onClick={() => {
+                    setPendingGradingOnly((prev) => !prev);
+                    setPage(1);
+                  }}
+                >
+                  <span>Pending Grading</span>
+                  <span className="filter-count mono">{pendingGradingCount}</span>
+                </button>
               </div>
 
               <search className="toolbar-right">
@@ -1361,12 +1808,20 @@ export default function AdminDashboard() {
                           </td>
                           <td data-label="Score">
                             {a.submission ? (
-                              <span className="mono" style={{ fontWeight: 600 }}>
-                                {a.submission.score}/{a.submission.total_questions}{" "}
-                                <span style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                                  ({a.submission.percentage}%)
+                              <div className="cell-stack">
+                                <span className="mono" style={{ fontWeight: 600 }}>
+                                  {a.submission.max_points !== undefined &&
+                                  a.submission.max_points !== a.submission.total_questions
+                                    ? `${a.submission.earned_points}/${a.submission.max_points} pts`
+                                    : `${a.submission.score}/${a.submission.total_questions}`}{" "}
+                                  <span style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                                    ({a.submission.percentage}%)
+                                  </span>
                                 </span>
-                              </span>
+                                {a.submission.grading_status === "pending_review" && (
+                                  <span className="badge badge--flagged">Pending Grading</span>
+                                )}
+                              </div>
                             ) : (
                               <span style={{ color: "var(--text-muted)" }}>—</span>
                             )}

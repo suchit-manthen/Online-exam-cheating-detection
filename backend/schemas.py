@@ -90,6 +90,7 @@ class CaptureFaceRequest:
 class AnalyzeFrameRequest:
     attempt_id: int
     image: str
+    ui_active: bool = False
 
 
 def parse_login(data):
@@ -160,4 +161,5 @@ def parse_analyze_frame(data):
     return AnalyzeFrameRequest(
         attempt_id=_parse_int(payload.get("attempt_id"), "attempt_id"),
         image=image,
+        ui_active=bool(payload.get("ui_active", False)),
     )

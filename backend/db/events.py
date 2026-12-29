@@ -3,6 +3,7 @@ import logging
 
 from config import Config
 from services.scoring_service import (
+    SOFT_BEHAVIORAL_EVENTS,
     check_termination_reason,
     compute_warning_level,
 )
@@ -21,17 +22,23 @@ def get_event_weight(cur, event_type):
     return row[0] if row else 1
 
 
-def _fetch_event_counts(cur, attempt_id):
+def _fetch_event_stats(cur, attempt_id):
     cur.execute(
         """
-        SELECT event_type, COUNT(*)
+        SELECT event_type, COUNT(*), COALESCE(SUM(weight), 0)
         FROM cheating_events
         WHERE attempt_id = %s
         GROUP BY event_type
         """,
         (attempt_id,)
     )
-    return {row[0]: int(row[1]) for row in cur.fetchall()}
+    counts = {}
+    hard_score = 0
+    for event_type, cnt, total_weight in cur.fetchall():
+        counts[event_type] = int(cnt)
+        if event_type not in SOFT_BEHAVIORAL_EVENTS:
+            hard_score += int(total_weight or 0)
+    return counts, hard_score
 
 
 def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=None, details=None):
@@ -95,8 +102,10 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
         )
 
         new_score = current_score + weight
-        event_counts = _fetch_event_counts(cur, attempt_id)
-        term_reason = check_termination_reason(new_score, event_counts, threshold=limit)
+        event_counts, hard_score = _fetch_event_stats(cur, attempt_id)
+        term_reason = check_termination_reason(
+            new_score, event_counts, threshold=limit, hard_score=hard_score
+        )
         new_status = None
 
         if term_reason and current_status == "ONGOING":
@@ -125,16 +134,17 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
             )
 
         logger.info(
-            "Logged %s (+%s) for attempt %s (score=%s, status=%s)",
-            event_type, weight, attempt_id, new_score, new_status or current_status
+            "Logged %s (+%s) for attempt %s (score=%s, hard_score=%s, status=%s)",
+            event_type, weight, attempt_id, new_score, hard_score, new_status or current_status
         )
 
         return {
             "found": True,
             "status": new_status,
-            "warning": compute_warning_level(new_score, limit),
+            "warning": compute_warning_level(new_score, limit, hard_score=hard_score),
             "termination_reason": term_reason,
             "cheating_score": new_score,
+            "hard_score": hard_score,
             "weight": weight,
         }
 
