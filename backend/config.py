@@ -207,6 +207,8 @@ class Config:
     JWT_MAX_SESSION_HOURS = _parse_int(os.environ.get("JWT_MAX_SESSION_HOURS"), 8)
     # Only seed default demo accounts automatically outside production unless explicitly enabled
     SEED_DEMO_USERS = _parse_bool(os.environ.get("SEED_DEMO_USERS"), default=not IS_PRODUCTION)
+    # 1-Click Recruiter Demo Mode & Demo Camera fallback
+    ENABLE_DEMO_MODE = _parse_bool(os.environ.get("ENABLE_DEMO_MODE"), default=not IS_PRODUCTION)
 
     # Proctoring & attempt thresholds
     PROCTORING_PROFILE = _ACTIVE_PROFILE_NAME

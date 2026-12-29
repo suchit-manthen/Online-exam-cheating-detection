@@ -9,7 +9,7 @@ export default function ProtectedRoute({ role, children }) {
     if (token || user) {
       clearAuth();
     }
-    return <Navigate to="/" replace />;
+    return <Navigate to="/login" replace />;
   }
 
   if (role && user.role !== role) {

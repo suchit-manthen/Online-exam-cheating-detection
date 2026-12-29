@@ -136,7 +136,224 @@ EXAMS = {
                 "correct_index": 1,
             },
         ],
-    }
+    },
+    "fullstack_showcase_1": {
+        "exam_id": "fullstack_showcase_1",
+        "title": "Full-Stack & Algorithms Practical Assessment",
+        "description": (
+            "Multi-format engineering assessment featuring architecture MCQs, multi-select security controls, "
+            "keyword and rubric-graded written responses, sandboxed Python & JavaScript coding with hidden tests, "
+            "and a practical architecture upload."
+        ),
+        "duration_seconds": 2700,
+        "is_active": True,
+        "questions": [
+            {
+                "id": 1,
+                "question": "Which PostgreSQL mechanism serializes concurrent transactions targeting the same logical key without locking an entire table?",
+                "question_type": "mcq_single",
+                "points": 2,
+                "options": [
+                    "pg_advisory_xact_lock(hashtext(key))",
+                    "SET LOCAL enable_seqscan = off",
+                    "VACUUM FULL on the target table",
+                    "CREATE UNLOGGED TABLE per request",
+                ],
+                "correct_index": 0,
+                "metadata": {},
+            },
+            {
+                "id": 2,
+                "question": "Why does an AI proctoring pipeline apply consecutive-frame hysteresis and wall-clock dwell thresholds before recording a soft behavioral violation?",
+                "question_type": "mcq_single",
+                "points": 2,
+                "options": [
+                    "To increase GPU memory usage during video decoding",
+                    "To filter brief natural gestures (blinks, head scratches) and prevent false positives",
+                    "To disable server-side JWT signature validation",
+                    "To bypass browser fullscreen requirements",
+                ],
+                "correct_index": 1,
+                "metadata": {},
+            },
+            {
+                "id": 3,
+                "question": "Which security controls strengthen JWT-based API authentication and webhook delivery? Select all that apply.",
+                "question_type": "mcq_multi",
+                "points": 3,
+                "options": [
+                    "Verifying HMAC-SHA256 signatures with constant-time comparison and a timestamp tolerance window",
+                    "Storing plaintext API keys in client-side source bundles",
+                    "Tracking revoked JWT IDs (jti) across server restarts",
+                    "Stripping answer keys and hidden test cases from student API responses",
+                ],
+                "metadata": {"correct_indices": [0, 2, 3]},
+            },
+            {
+                "id": 4,
+                "question": "Explain why HTTP PUT is considered idempotent and how an idempotency key prevents duplicate writes during client retries.",
+                "question_type": "short_answer",
+                "points": 4,
+                "options": [],
+                "metadata": {
+                    "expected_keywords": ["idempotent", "retry", "duplicate"],
+                    "case_sensitive": False,
+                    "max_length": 1000,
+                    "rubric": "Explain idempotent semantics, safe network retries, and preventing duplicate side effects.",
+                },
+            },
+            {
+                "id": 5,
+                "question": "Design a fault-tolerant webhook delivery pipeline that guarantees reliable event delivery with cryptographic verification, retry backoff, and auditability.",
+                "question_type": "short_answer",
+                "points": 5,
+                "options": [],
+                "metadata": {
+                    "expected_keywords": [],
+                    "case_sensitive": False,
+                    "max_length": 3000,
+                    "rubric": (
+                        "Evaluate HMAC-SHA256 payload signing, replay-window timestamp checks, "
+                        "non-blocking dispatch with exponential backoff, dead-letter tracking, and delivery audit logs."
+                    ),
+                },
+            },
+            {
+                "id": 6,
+                "question": (
+                    "Two Sum (Python): Read a line of space-separated integers and a target integer on the second line from stdin. "
+                    "Print the 0-based indices `i j` (`i < j`) of the first pair summing to target, or `-1` if no pair exists."
+                ),
+                "question_type": "coding",
+                "points": 6,
+                "options": [],
+                "metadata": {
+                    "language": "python",
+                    "starter_code": (
+                        "import sys\n\n"
+                        "def solve():\n"
+                        "    lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]\n"
+                        "    if len(lines) < 2:\n"
+                        "        print(-1)\n"
+                        "        return\n"
+                        "    nums = list(map(int, lines[0].split()))\n"
+                        "    target = int(lines[1])\n"
+                        "    # TODO: Find first pair (i < j) summing to target and print 'i j' or '-1'\n"
+                        "    seen = {}\n"
+                        "    for idx, value in enumerate(nums):\n"
+                        "        complement = target - value\n"
+                        "        if complement in seen:\n"
+                        "            print(f\"{seen[complement]} {idx}\")\n"
+                        "            return\n"
+                        "        seen[value] = idx\n"
+                        "    print(-1)\n\n"
+                        "if __name__ == \"__main__\":\n"
+                        "    solve()\n"
+                    ),
+                    "test_cases": [
+                        {
+                            "input": "2 7 11 15\n9\n",
+                            "expected_output": "0 1",
+                            "is_hidden": False,
+                            "weight": 1.0,
+                        },
+                        {
+                            "input": "3 2 4\n6\n",
+                            "expected_output": "1 2",
+                            "is_hidden": False,
+                            "weight": 1.0,
+                        },
+                        {
+                            "input": "-3 4 3 90\n0\n",
+                            "expected_output": "0 2",
+                            "is_hidden": True,
+                            "weight": 1.5,
+                        },
+                        {
+                            "input": "1 5 9\n20\n",
+                            "expected_output": "-1",
+                            "is_hidden": True,
+                            "weight": 1.5,
+                        },
+                    ],
+                },
+            },
+            {
+                "id": 7,
+                "question": (
+                    "Balanced Brackets (JavaScript): Read a string of bracket characters (`()`, `[]`, `{}`) from stdin "
+                    "and print `true` if every opening bracket is closed in the correct order, or `false` otherwise."
+                ),
+                "question_type": "coding",
+                "points": 6,
+                "options": [],
+                "metadata": {
+                    "language": "javascript",
+                    "starter_code": (
+                        "const fs = require('fs');\n"
+                        "const input = fs.readFileSync(0, 'utf8').trim();\n\n"
+                        "function isBalanced(str) {\n"
+                        "  const pairs = { ')': '(', ']': '[', '}': '{' };\n"
+                        "  const stack = [];\n"
+                        "  for (const ch of str) {\n"
+                        "    if (ch === '(' || ch === '[' || ch === '{') {\n"
+                        "      stack.push(ch);\n"
+                        "    } else if (pairs[ch]) {\n"
+                        "      if (stack.pop() !== pairs[ch]) return false;\n"
+                        "    }\n"
+                        "  }\n"
+                        "  return stack.length === 0;\n"
+                        "}\n\n"
+                        "console.log(isBalanced(input) ? 'true' : 'false');\n"
+                    ),
+                    "test_cases": [
+                        {
+                            "input": "({[]})\n",
+                            "expected_output": "true",
+                            "is_hidden": False,
+                            "weight": 1.0,
+                        },
+                        {
+                            "input": "([)]\n",
+                            "expected_output": "false",
+                            "is_hidden": False,
+                            "weight": 1.0,
+                        },
+                        {
+                            "input": "{[()()]}\n",
+                            "expected_output": "true",
+                            "is_hidden": True,
+                            "weight": 1.5,
+                        },
+                        {
+                            "input": "(((\n",
+                            "expected_output": "false",
+                            "is_hidden": True,
+                            "weight": 1.5,
+                        },
+                    ],
+                },
+            },
+            {
+                "id": 8,
+                "question": (
+                    "Architecture Artifact Upload: Upload a concise architecture brief or system diagram explaining how you "
+                    "would scale a proctored exam platform with PostgreSQL, Redis, and S3-compatible snapshot storage."
+                ),
+                "question_type": "exercise_upload",
+                "points": 5,
+                "options": [],
+                "metadata": {
+                    "instructions": (
+                        "Attach a PDF, Markdown, TXT, or PNG artifact (up to 5 MB) or summarize your deployment "
+                        "topology in the notes field."
+                    ),
+                    "allowed_extensions": [".pdf", ".md", ".txt", ".png"],
+                    "max_file_mb": 5.0,
+                },
+            },
+        ],
+    },
 }
 
 # Backwards-compatible alias

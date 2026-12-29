@@ -14,6 +14,8 @@ import { enterFullscreen } from "../utils/fullscreen";
 
 const TOTAL_LIVENESS_FRAMES = 4;
 const LIVENESS_FRAME_INTERVAL_MS = 300;
+const DEMO_CAMERA_JPEG_DATA_URI =
+  "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDz+iiigD//2Q==";
 
 const LIVENESS_PROMPTS = [
   "Capturing liveness frames 1/4 — look directly at the camera...",
@@ -383,6 +385,118 @@ export default function FaceVerify() {
     }
   };
 
+  const handleDemoCameraContinue = async () => {
+    if (resumableAttempt) {
+      setError("You already have a verified active session. Click Resume Active Session to continue.");
+      return;
+    }
+
+    const targetExamId = selectedExamId || examMeta?.exam_id || "";
+    if (!attemptId && !targetExamId) {
+      setError("Please select an active exam before starting verification.");
+      return;
+    }
+    if (!attemptId && blockedExamIds[targetExamId]) {
+      setError(blockedExamIds[targetExamId]);
+      return;
+    }
+
+    setVerifying(true);
+    setError("");
+    setInfoNotice("");
+    setVerifiedPendingContinue(null);
+    setCaptureStep(0);
+
+    try {
+      let activeAttemptId = attemptId;
+      let activeExamMeta = selectedExam;
+      let activeExpiresAt = expiresAt;
+      let activeExamId = targetExamId;
+
+      if (!activeAttemptId) {
+        setCaptureStatus("Initializing secure exam session...");
+        const startData = await apiRequest("/start-exam", {
+          method: "POST",
+          body: { exam_id: targetExamId },
+          onUnauthorized: () => navigate("/", { replace: true }),
+        });
+
+        if (!mountedRef.current) return;
+
+        activeAttemptId = startData.attempt_id;
+        activeExamMeta = startData.exam || selectedExam;
+        activeExpiresAt = startData.expires_at || null;
+        activeExamId = startData.exam?.exam_id || targetExamId;
+
+        setAttemptId(activeAttemptId);
+        setExamMeta(activeExamMeta);
+        setExpiresAt(activeExpiresAt);
+      }
+
+      if (activeAttemptId) {
+        try {
+          await apiRequest(`/attempts/${encodeURIComponent(activeAttemptId)}/consent`, {
+            method: "POST",
+            body: {
+              consent_version: "v1.0",
+              accepted: Boolean(biometricConsentAccepted),
+            },
+          });
+        } catch {
+          // Non-blocking consent audit recording
+        }
+      }
+
+      setCaptureStatus("Completing Demo Camera check-in...");
+      const verifyData = await apiRequest("/capture-face", {
+        method: "POST",
+        body: {
+          attempt_id: activeAttemptId,
+          frame: DEMO_CAMERA_JPEG_DATA_URI,
+          demo_camera: true,
+        },
+        onUnauthorized: () => navigate("/", { replace: true }),
+      });
+
+      if (!mountedRef.current) return;
+
+      await enterExamSession({
+        attemptId: activeAttemptId,
+        examId: activeExamId,
+        examMeta: activeExamMeta,
+        expiresAt: activeExpiresAt,
+        identityTracking: verifyData?.identity_tracking || "demo_camera",
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const code = err?.code || err?.data?.error?.code;
+      if (code === "DEMO_MODE_DISABLED") {
+        setError("Demo camera fallback is disabled on this server. Please connect a webcam to continue.");
+      } else if (code === "EXAM_LOCKED" || code === "ATTEMPT_LIMIT_REACHED") {
+        const msg =
+          err.message ||
+          (code === "EXAM_LOCKED"
+            ? "This exam is locked because a previous attempt was terminated. Contact an administrator or select another exam."
+            : "Maximum attempt limit reached for this exam. Select another exam or contact an administrator.");
+        if (targetExamId) {
+          setBlockedExamIds((prev) => ({ ...prev, [targetExamId]: msg }));
+        }
+        setError(msg);
+      } else if (err?.status === 409) {
+        setError(err.message || "An active attempt already exists for this assessment.");
+        await initializeSession({ preserveError: true });
+      } else {
+        setError(err.message || "Demo camera check-in failed. Please try again.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setVerifying(false);
+        setCaptureStatus("");
+        setCaptureStep(0);
+      }
+    }
+  };
+
   const durationMinutes = selectedExam?.duration_seconds
     ? Math.round(selectedExam.duration_seconds / 60)
     : 30;
@@ -611,32 +725,52 @@ export default function FaceVerify() {
                   <span>Reload Assessments</span>
                 </button>
               ) : (
-                <button
-                  type="button"
-                  className="btn btn--primary btn--lg btn--block"
-                  onClick={handleVerifyAndStart}
-                  disabled={
-                    verifying ||
-                    initializing ||
-                    !cameraReady ||
-                    Boolean(cameraError) ||
-                    (!attemptId && !selectedExamId) ||
-                    Boolean(selectedExamBlockedReason) ||
-                    !biometricConsentAccepted
-                  }
-                >
-                  {verifying ? (
-                    <>
-                      <span className="spinner" aria-hidden="true" />
-                      <span>{captureStatus || "Verifying Identity..."}</span>
-                    </>
-                  ) : (
-                    <>
-                      <CameraIcon size={18} />
-                      <span>Verify Identity &amp; Start Exam</span>
-                    </>
+                <>
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--lg btn--block"
+                    onClick={handleVerifyAndStart}
+                    disabled={
+                      verifying ||
+                      initializing ||
+                      !cameraReady ||
+                      Boolean(cameraError) ||
+                      (!attemptId && !selectedExamId) ||
+                      Boolean(selectedExamBlockedReason) ||
+                      !biometricConsentAccepted
+                    }
+                  >
+                    {verifying ? (
+                      <>
+                        <span className="spinner" aria-hidden="true" />
+                        <span>{captureStatus || "Verifying Identity..."}</span>
+                      </>
+                    ) : (
+                      <>
+                        <CameraIcon size={18} />
+                        <span>Verify Identity &amp; Start Exam</span>
+                      </>
+                    )}
+                  </button>
+
+                  {!initializing && (hasSelectableExams || attemptId) && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--sm btn--block"
+                      onClick={handleDemoCameraContinue}
+                      disabled={
+                        verifying ||
+                        initializing ||
+                        (!attemptId && !selectedExamId) ||
+                        Boolean(selectedExamBlockedReason) ||
+                        !biometricConsentAccepted
+                      }
+                      style={{ justifyContent: "center" }}
+                    >
+                      No webcam? Continue with Demo Camera
+                    </button>
                   )}
-                </button>
+                </>
               )}
             </div>
           </section>

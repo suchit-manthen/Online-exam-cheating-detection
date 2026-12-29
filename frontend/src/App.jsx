@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import ProtectedRoute from "./components/ProtectedRoute";
+import Landing from "./pages/Landing";
 import Login from "./pages/Login";
 import FaceVerify from "./pages/FaceVerify";
 import Exam from "./pages/Exam";
@@ -11,7 +12,8 @@ import SharedReport from "./pages/SharedReport";
 function App() {
   return (
     <Routes>
-      <Route path="/" element={<Login />} />
+      <Route path="/" element={<Landing />} />
+      <Route path="/login" element={<Login />} />
       <Route
         path="/face-verify"
         element={

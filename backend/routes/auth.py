@@ -1,10 +1,11 @@
+import os
 import time
 
 from flask import Blueprint, current_app, g, jsonify, request
 from psycopg2 import errors as pg_errors
 
 from config import Config
-from db.users import create_user, get_user_by_email, get_user_by_id
+from db.users import create_user, ensure_demo_users, get_user_by_email, get_user_by_id
 from routes import api_error
 from schemas import parse_login, parse_register
 from services.auth_service import (
@@ -14,12 +15,18 @@ from services.auth_service import (
     revoke_token,
     verify_password,
 )
+from services.demo_service import (
+    ensure_demo_showcase_data,
+    is_demo_mode_enabled,
+    reset_student_demo_locks,
+)
+from services.partner_service import create_shared_report_token
 from services.rate_limiter import rate_limit
 
-auth_bp = Blueprint("auth", __name__, url_prefix="/auth")
+auth_bp = Blueprint("auth", __name__)
 
 
-@auth_bp.route("/register", methods=["POST"])
+@auth_bp.route("/auth/register", methods=["POST"])
 @rate_limit(limit=10, window_seconds=60, scope="auth_register")
 def register():
     payload = parse_register(request.get_json(silent=True))
@@ -39,7 +46,7 @@ def register():
     }), 201
 
 
-@auth_bp.route("/login", methods=["POST"])
+@auth_bp.route("/auth/login", methods=["POST"])
 @rate_limit(limit=15, window_seconds=60, scope="auth_login")
 def login():
     payload = parse_login(request.get_json(silent=True))
@@ -55,7 +62,72 @@ def login():
     })
 
 
-@auth_bp.route("/logout", methods=["POST"])
+@auth_bp.route("/auth/demo-login", methods=["POST"])
+@rate_limit(limit=30, window_seconds=60, scope="auth_demo_login")
+def demo_login():
+    if not is_demo_mode_enabled():
+        return api_error(403, "DEMO_MODE_DISABLED", "Demo mode is disabled on this server.")
+
+    raw_body = request.get_json(silent=True)
+    if raw_body is None:
+        raw_body = {}
+    if not isinstance(raw_body, dict):
+        return api_error(400, "BAD_REQUEST", "Request body must be a JSON object")
+
+    role = str(raw_body.get("role") or "student").strip().lower()
+    if role not in ("student", "admin"):
+        return api_error(400, "BAD_REQUEST", "role must be 'student' or 'admin'")
+
+    ensure_demo_showcase_data()
+
+    if role == "admin":
+        demo_email = os.environ.get("DEMO_ADMIN_EMAIL", "admin@example.com").strip().lower()
+    else:
+        demo_email = os.environ.get("DEMO_STUDENT_EMAIL", "student@example.com").strip().lower()
+
+    user = get_user_by_email(demo_email)
+    if not user:
+        ensure_demo_users()
+        user = get_user_by_email(demo_email)
+    if not user:
+        return api_error(503, "SERVICE_UNAVAILABLE", "Demo account is currently unavailable.")
+
+    if role == "student":
+        reset_student_demo_locks(user["email"])
+
+    expiry_minutes = int(current_app.config.get("JWT_EXPIRY_MINUTES", Config.JWT_EXPIRY_MINUTES))
+    token = create_access_token(user["id"], user["email"], user["role"])
+    return jsonify({
+        "token": token,
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_in": expiry_minutes * 60,
+        "user": {"id": user["id"], "email": user["email"], "role": user["role"]},
+        "demo_mode": True,
+    })
+
+
+@auth_bp.route("/public/demo-report-token", methods=["GET"])
+@rate_limit(limit=30, window_seconds=60, scope="public_demo_report_token")
+def public_demo_report_token():
+    if not is_demo_mode_enabled():
+        return api_error(403, "DEMO_MODE_DISABLED", "Demo mode is disabled on this server.")
+
+    flagged_attempt_id = ensure_demo_showcase_data()
+    if flagged_attempt_id is None:
+        return api_error(503, "SERVICE_UNAVAILABLE", "Demo audit report is currently unavailable.")
+
+    token = create_shared_report_token(attempt_id=flagged_attempt_id, partner_id=None)
+    resp = jsonify({
+        "token": token,
+        "attempt_id": flagged_attempt_id,
+        "report_path": f"/report/{token}",
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@auth_bp.route("/auth/logout", methods=["POST"])
 @require_auth
 @rate_limit(limit=30, window_seconds=60, scope="auth_logout")
 def logout():
@@ -66,7 +138,7 @@ def logout():
     return jsonify({"status": "logged_out"})
 
 
-@auth_bp.route("/refresh", methods=["POST"])
+@auth_bp.route("/auth/refresh", methods=["POST"])
 @require_auth
 @rate_limit(limit=20, window_seconds=60, scope="auth_refresh")
 def refresh():
@@ -105,7 +177,7 @@ def refresh():
     })
 
 
-@auth_bp.route("/me", methods=["GET"])
+@auth_bp.route("/auth/me", methods=["GET"])
 @require_auth
 def me():
     return jsonify({"user": g.current_user})

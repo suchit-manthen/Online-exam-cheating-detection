@@ -17,12 +17,14 @@ from proctoring.face_auth import (
 from routes import api_error
 from schemas import decode_base64_image, parse_capture_face
 from services.auth_service import require_auth, user_owns_attempt
+from services.demo_service import is_demo_mode_enabled
 from services.proctoring_service import cache_face_embedding, set_attempt_baseline
 from services.rate_limiter import rate_limit
 
 bp = Blueprint("face_auth", __name__)
 
 MAX_ENROLLMENT_FRAMES = 5
+DEMO_CAMERA_SENTINEL = {"mode": "demo_camera"}
 
 
 def _persist_face_enrollment(attempt_id, embedding, liveness_verified=False):
@@ -37,7 +39,19 @@ def _persist_face_enrollment(attempt_id, embedding, liveness_verified=False):
 @rate_limit(limit=15, window_seconds=60, scope="capture_face")
 def capture_face():
     raw_body = request.get_json(silent=True) or {}
-    payload = parse_capture_face(raw_body)
+    demo_camera_requested = isinstance(raw_body, dict) and raw_body.get("demo_camera") is True
+
+    if demo_camera_requested and not is_demo_mode_enabled():
+        return api_error(
+            403,
+            "DEMO_MODE_DISABLED",
+            "Demo camera mode is disabled on this server.",
+        )
+
+    if demo_camera_requested and not raw_body.get("frame") and not raw_body.get("image") and not raw_body.get("frames"):
+        payload = parse_capture_face({**raw_body, "frame": "demo_camera"})
+    else:
+        payload = parse_capture_face(raw_body)
 
     owner = get_attempt_owner(payload.attempt_id)
     if owner is None:
@@ -52,6 +66,38 @@ def capture_face():
             "FACE_ALREADY_REGISTERED",
             "Face identity is already registered for this attempt.",
         )
+
+    if demo_camera_requested:
+        persisted = _persist_face_enrollment(
+            payload.attempt_id,
+            DEMO_CAMERA_SENTINEL,
+            liveness_verified=True,
+        )
+        if not persisted:
+            return api_error(
+                409,
+                "FACE_ALREADY_REGISTERED",
+                "Face identity is already registered for this attempt.",
+            )
+        cache_face_embedding(payload.attempt_id, DEMO_CAMERA_SENTINEL)
+        return jsonify({
+            "status": "FACE_REGISTERED",
+            "identity_tracking": "demo_camera",
+            "samples_used": 0,
+            "quality_hint": None,
+            "liveness": {
+                "passed": True,
+                "mode": "demo_camera",
+                "liveness_score": 1.0,
+                "frames_checked": 0,
+                "mean_frame_diff": 0.0,
+                "blink_detected": False,
+                "motion_detected": False,
+                "reason": "Demo camera fallback enabled for recruiter walkthrough.",
+            },
+            "baseline_calibrated": False,
+            "demo_camera": True,
+        })
 
     # Support multi-frame centroid & liveness capture (`frames: [...]`) alongside single `frame`
     raw_frames = raw_body.get("frames")
