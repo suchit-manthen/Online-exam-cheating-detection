@@ -265,3 +265,56 @@ ALTER TABLE submissions
 CREATE INDEX IF NOT EXISTS idx_submissions_grading_status
     ON submissions (grading_status)
     WHERE grading_status = 'pending_review';
+
+-- =============================================================================
+-- Phase 4: Proctoring-as-a-Service — Partner Integrations & HMAC Webhooks
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS partner_integrations (
+    id              SERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    api_key_prefix  TEXT NOT NULL,
+    api_key_hash    TEXT UNIQUE NOT NULL,
+    webhook_url     TEXT,
+    webhook_secret  TEXT,
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_partner_integrations_active
+    ON partner_integrations (is_active, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id              SERIAL PRIMARY KEY,
+    partner_id      INTEGER NOT NULL REFERENCES partner_integrations(id) ON DELETE CASCADE,
+    attempt_id      INTEGER REFERENCES exam_attempts(id) ON DELETE CASCADE,
+    event_name      TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    signature       TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    http_status     INTEGER,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_partner_created
+    ON webhook_deliveries (partner_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_attempt_id
+    ON webhook_deliveries (attempt_id);
+
+-- Link exam_attempts to partner integrations & external LMS/ATS identifiers
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS partner_id INTEGER REFERENCES partner_integrations(id) ON DELETE SET NULL;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS external_session_id TEXT;
+
+ALTER TABLE exam_attempts
+    ADD COLUMN IF NOT EXISTS external_candidate_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_partner_id
+    ON exam_attempts (partner_id)
+    WHERE partner_id IS NOT NULL;

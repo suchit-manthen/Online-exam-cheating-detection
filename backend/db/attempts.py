@@ -303,8 +303,18 @@ def _fetch_event_stats(cur, attempt_id):
     return counts, hard_score
 
 
+def _emit_partner_webhook_safe(attempt_id, event_name, data):
+    try:
+        from services.partner_service import dispatch_partner_webhook
+
+        dispatch_partner_webhook(attempt_id, event_name, data)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
     limit = threshold if threshold is not None else Config.TERMINATION_SCORE_THRESHOLD
+    transitioned = False
     with db_cursor(commit=True) as cur:
         cur.execute(
             """
@@ -328,6 +338,7 @@ def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
                 status, score, event_counts, threshold=limit
             )
         else:
+            transitioned = True
             status, computed_term_reason = compute_final_status(
                 score, event_counts, threshold=limit, hard_score=hard_score
             )
@@ -356,7 +367,21 @@ def end_attempt(attempt_id, threshold=None, force_flag=False, flag_reason=None):
                 """,
                 (status, reason, attempt_id),
             )
-        return {"status": status, "score": score, "reason": reason}
+        result = {"status": status, "score": score, "reason": reason}
+
+    if transitioned:
+        webhook_data = {
+            "status": result["status"],
+            "cheating_score": result["score"],
+            "flag_reason": result["reason"],
+        }
+        if result["status"] == "TERMINATED":
+            _emit_partner_webhook_safe(attempt_id, "session.terminated", webhook_data)
+        elif result["status"] == "FLAGGED":
+            _emit_partner_webhook_safe(attempt_id, "session.flagged", webhook_data)
+        _emit_partner_webhook_safe(attempt_id, "report.ready", webhook_data)
+
+    return result
 
 
 def increment_frames_analyzed(attempt_id, delta=1):
@@ -525,12 +550,25 @@ def evaluate_attempt(attempt_id, threshold=None):
                     (admin_status, term_reason, attempt_id),
                 )
 
-        return {
+        eval_result = {
             "status": admin_status,
             "warning": compute_warning_level(score, limit, hard_score=hard_score),
             "termination_reason": term_reason,
             "cheating_score": score,
         }
+
+    if eval_result["status"] == "TERMINATED":
+        _emit_partner_webhook_safe(
+            attempt_id,
+            "session.terminated",
+            {
+                "status": "TERMINATED",
+                "cheating_score": eval_result["cheating_score"],
+                "termination_reason": eval_result["termination_reason"],
+            },
+        )
+
+    return eval_result
 
 
 def auto_flag_abandoned_attempts(timeout_minutes=None):
@@ -552,6 +590,7 @@ def auto_flag_abandoned_attempts(timeout_minutes=None):
 
 
 def terminate_attempt(attempt_id):
+    terminated = False
     with db_cursor(commit=True) as cur:
         now = datetime.now(UTC)
         cur.execute(
@@ -564,6 +603,17 @@ def terminate_attempt(attempt_id):
             WHERE id = %s AND status = 'ONGOING'
             """,
             (now, now, attempt_id),
+        )
+        terminated = cur.rowcount > 0
+
+    if terminated:
+        _emit_partner_webhook_safe(
+            attempt_id,
+            "session.terminated",
+            {
+                "status": "TERMINATED",
+                "termination_reason": "Terminated due to integrity breach",
+            },
         )
 
 

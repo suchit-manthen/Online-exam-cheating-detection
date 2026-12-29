@@ -16,6 +16,7 @@ from routes.auth import auth_bp
 from routes.exam import exam_bp
 from routes.face_auth import bp as face_auth_bp
 from routes.frontend_events import frontend_bp
+from routes.partner import partner_bp
 from routes.proctoring import proctoring_bp
 from schemas import ValidationError
 from services.proctoring_service import get_ml_capabilities, get_store_stats
@@ -98,7 +99,7 @@ def create_app(config_class=Config):
             r"/*": {
                 "origins": app.config["CORS_ORIGINS"],
                 "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-                "allow_headers": ["Content-Type", "Authorization", "X-Request-ID"],
+                "allow_headers": ["Content-Type", "Authorization", "X-Request-ID", "X-Partner-API-Key"],
                 "expose_headers": ["X-Request-ID", "Retry-After", "X-Total-Count"],
                 "max_age": 600,
             }
@@ -120,7 +121,7 @@ def create_app(config_class=Config):
         if app.config.get("IS_PRODUCTION"):
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam", "/attempts")):
+        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam", "/attempts", "/api/v1/partner")):
             response.headers["Cache-Control"] = "no-store"
 
         return response
@@ -173,6 +174,7 @@ def create_app(config_class=Config):
     app.register_blueprint(frontend_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(face_auth_bp)
+    app.register_blueprint(partner_bp)
 
     return app
 

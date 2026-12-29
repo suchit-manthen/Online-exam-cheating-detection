@@ -138,7 +138,7 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
             event_type, weight, attempt_id, new_score, hard_score, new_status or current_status
         )
 
-        return {
+        result = {
             "found": True,
             "status": new_status,
             "warning": compute_warning_level(new_score, limit, hard_score=hard_score),
@@ -147,6 +147,26 @@ def log_event_and_evaluate(event_type, attempt_id, threshold=None, evidence_url=
             "hard_score": hard_score,
             "weight": weight,
         }
+
+    if result["status"] == "TERMINATED":
+        try:
+            from services.partner_service import dispatch_partner_webhook
+
+            dispatch_partner_webhook(
+                attempt_id,
+                "session.terminated",
+                {
+                    "status": "TERMINATED",
+                    "cheating_score": result["cheating_score"],
+                    "hard_score": result["hard_score"],
+                    "termination_reason": result["termination_reason"],
+                    "trigger_event": event_type,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to dispatch session.terminated webhook for attempt %s: %s", attempt_id, exc)
+
+    return result
 
 
 def log_event(event_type, attempt_id):

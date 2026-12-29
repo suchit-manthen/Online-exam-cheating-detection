@@ -5,6 +5,7 @@ import FaceVerify from "./pages/FaceVerify";
 import Exam from "./pages/Exam";
 import AdminDashboard from "./pages/AdminDashboard";
 import AttemptDetails from "./pages/AttemptDetails";
+import SharedReport from "./pages/SharedReport";
 
 function App() {
   return (
@@ -50,6 +51,7 @@ function App() {
           </ProtectedRoute>
         }
       />
+      <Route path="/report/:token" element={<SharedReport />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
