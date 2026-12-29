@@ -1,10 +1,70 @@
-# Production Deployment Guide (Render + Vercel)
+# Production Deployment Guide (Hugging Face Spaces + Neon + Vercel, or Render)
 
-This guide walks through deploying the **SecureExam** backend, PostgreSQL database, and optional Redis / S3 integrations to **Render**, and the React + Vite frontend to **Vercel**.
+This guide walks through deploying the **SecureExam** full AI backend (**MediaPipe + YOLO11 + DeepFace + Python/JS Code Sandbox**), PostgreSQL 16 database, and React + Vite frontend.
 
 ---
 
-## Architecture in Production
+## Option 1 — 100% Free Full-AI Stack: Hugging Face Spaces + Neon + Vercel (Recommended)
+
+Runs the **entire AI stack** (`requirements.txt`: MediaPipe + YOLO11 + DeepFace + Node.js/Python coding runner) on **16 GB RAM Free** with a permanent PostgreSQL database and Vercel CDN.
+
+```text
+Browser (HTTPS + Webcam)
+   │
+   ├──► Vercel (Frontend SPA: https://<your-app>.vercel.app)
+   │       └─ VITE_API_URL = https://<hf-user>-<space-name>.hf.space
+   │
+   └──► Hugging Face Spaces Docker (16 GB RAM Free: https://<hf-user>-<space-name>.hf.space)
+           ├─ CORS_ORIGINS / FRONTEND_BASE_URL = https://<your-app>.vercel.app
+           ├─ DATABASE_URL = Neon.tech Free PostgreSQL 16 (?sslmode=require)
+           └─ REDIS_URL / S3_BUCKET = Optional Upstash Redis + Cloudflare R2
+```
+
+### 1. Create Free Permanent PostgreSQL 16 on Neon
+1. Sign up at [neon.tech](https://neon.tech) and create a project (`secureexam`, PostgreSQL 16).
+2. Copy the **Connection String** (`postgresql://neondb_owner:...@ep-...neon.tech/neondb?sslmode=require`).
+   *(SecureExam's connection pool automatically keeps sockets alive and recovers transparently when Neon scales to zero.)*
+
+### 2. Create a Docker Space on Hugging Face
+1. Go to [huggingface.co/new-space](https://huggingface.co/new-space).
+2. Enter **Space name** (e.g. `secureexam-api`), choose **SDK → Docker → Blank**, **Hardware → CPU basic (2 vCPU · 16 GB RAM · Free)**, visibility **Public** (so your Vercel frontend can reach the API cleanly), and click **Create Space**.
+3. Create a Hugging Face **Write** Access Token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (used as your Git password when pushing).
+4. In your Space's **Settings → Variables and secrets**, add:
+
+| Type | Name | Value |
+| :--- | :--- | :--- |
+| **Secret** | `DATABASE_URL` | *(Your Neon connection string with `?sslmode=require`)* |
+| **Secret** | `JWT_SECRET_KEY` | *(Any 64-char random hex secret)* |
+| **Variable** | `ENVIRONMENT` | `production` |
+| **Variable** | `PORT` | `7860` |
+| **Variable** | `TRUST_PROXY_COUNT` | `1` |
+| **Variable** | `AUTO_INIT_SCHEMA` | `true` |
+| **Variable** | `ENABLE_DEMO_MODE` | `true` *(1-click Student/Admin/Report demo + Demo Camera)* |
+| **Variable** | `ALLOW_LOCAL_CODE_SANDBOX` | `true` *(runs Python + JS coding tests inside the Space container)* |
+| **Variable** | `PROCTORING_PROFILE` | `balanced` |
+| **Variable** | `WARNING_SCORE_THRESHOLD` | `10` |
+| **Variable** | `FLAG_SCORE_THRESHOLD` | `18` |
+| **Variable** | `FINAL_WARNING_SCORE_THRESHOLD` | `24` |
+| **Variable** | `TERMINATION_SCORE_THRESHOLD` | `30` |
+| **Variable** | `MAX_EVIDENCE_SNAPSHOTS` | `25` |
+| **Variable** | `CORS_ORIGINS` | *(Set to your exact Vercel URL after Step 4, e.g. `https://secureexam.vercel.app`)* |
+| **Variable** | `FRONTEND_BASE_URL` | *(Same exact Vercel URL)* |
+
+5. Push `backend/` in **one command** from PowerShell:
+   ```powershell
+   .\scripts\deploy_hf_space.ps1 -SpaceUrl "https://huggingface.co/spaces/<YOUR_HF_USERNAME>/secureexam-api"
+   ```
+6. Wait ~3–5 minutes for the Docker build in the Space **Logs** tab, then verify:
+   - `https://<YOUR_HF_USERNAME>-secureexam-api.hf.space/health` → `200 OK`
+   - `https://<YOUR_HF_USERNAME>-secureexam-api.hf.space/ready` → `{"database": "up", "status": "ready"}`
+
+### 3. Deploy Frontend on Vercel & Link Origins
+1. Follow **Part 2 (Vercel)** below, setting `VITE_API_URL=https://<YOUR_HF_USERNAME>-secureexam-api.hf.space` (no trailing slash).
+2. Copy your live Vercel URL (`https://<your-app>.vercel.app`) back into your HF Space **Settings → Variables** for BOTH `CORS_ORIGINS` and `FRONTEND_BASE_URL` (the Space restarts automatically in ~10s).
+
+---
+
+## Option 2 — Render + Vercel Architecture
 
 ```text
 Browser (HTTPS + Webcam)

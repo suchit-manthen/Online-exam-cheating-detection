@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     TF_ENABLE_ONEDNN_OPTS=0 \
     HOME=/home/appuser \
-    DEEPFACE_HOME=/home/appuser/.deepface \
+    DEEPFACE_HOME=/tmp/deepface \
     KERAS_HOME=/tmp/keras \
     TORCH_HOME=/tmp/torch \
     XDG_CACHE_HOME=/tmp/.cache \
@@ -45,8 +45,11 @@ RUN pip install --upgrade pip && \
     fi
 
 COPY --chown=appuser:appuser . .
-RUN mkdir -p /tmp/Ultralytics /tmp/matplotlib /tmp/keras /tmp/torch /tmp/.cache /home/appuser/.deepface && \
-    chown -R appuser:appuser /app /home/appuser /tmp/Ultralytics /tmp/matplotlib /tmp/keras /tmp/torch /tmp/.cache
+# Keep ML cache directories writable across both UID 10001 (Docker/Render) and UID 1000 (Hugging Face Spaces)
+RUN mkdir -p /tmp/Ultralytics /tmp/matplotlib /tmp/keras /tmp/torch /tmp/.cache /tmp/deepface /home/appuser/.deepface && \
+    chown -R appuser:appuser /app /home/appuser /tmp/Ultralytics /tmp/matplotlib /tmp/keras /tmp/torch /tmp/.cache /tmp/deepface && \
+    chmod -R a+rX /app && \
+    chmod -R 1777 /tmp/Ultralytics /tmp/matplotlib /tmp/keras /tmp/torch /tmp/.cache /tmp/deepface /home/appuser/.deepface
 
 USER appuser
 

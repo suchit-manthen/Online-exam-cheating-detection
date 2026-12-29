@@ -60,7 +60,16 @@ def init_db_pool(database_url=None, minconn=None, maxconn=None):
         _min = minconn if minconn is not None else _pool_config.get("minconn", Config.DB_POOL_MIN)
         _max = maxconn if maxconn is not None else _pool_config.get("maxconn", Config.DB_POOL_MAX)
         _pool_config = {"database_url": dsn, "minconn": _min, "maxconn": _max}
-        _pool = ThreadedConnectionPool(_min, _max, dsn=dsn, connect_timeout=10)
+        _pool = ThreadedConnectionPool(
+            _min,
+            _max,
+            dsn=dsn,
+            connect_timeout=10,
+            keepalives=1,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=5,
+        )
         _pool_pid = current_pid
         logger.info(
             "PostgreSQL connection pool initialized (pid=%s, min=%s, max=%s)",
@@ -90,16 +99,29 @@ def close_db_pool():
             _pool_pid = None
 
 
+def _borrow_healthy_connection(pool):
+    """Borrow a live connection from the pool, transparently evicting dead Neon/cloud idle sockets."""
+    for attempt in range(2):
+        conn = pool.getconn()
+        if conn.closed:
+            pool.putconn(conn, close=True)
+            continue
+        try:
+            with conn.cursor() as probe:
+                probe.execute("SELECT 1")
+            conn.rollback()
+            return conn
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            logger.info("Discarding stale PostgreSQL socket (attempt %s): %s", attempt + 1, exc)
+            pool.putconn(conn, close=True)
+    return pool.getconn()
+
+
 @contextmanager
 def db_cursor(commit=False):
     """Borrow a pooled connection and yield a cursor with automatic cleanup and stale-socket eviction."""
     pool = init_db_pool()
-    conn = pool.getconn()
-
-    # Discard stale/closed connections before executing queries (important on managed cloud PostgreSQL)
-    if conn.closed:
-        pool.putconn(conn, close=True)
-        conn = pool.getconn()
+    conn = _borrow_healthy_connection(pool)
 
     cur = conn.cursor()
     broken = False
