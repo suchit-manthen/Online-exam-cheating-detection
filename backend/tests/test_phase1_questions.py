@@ -191,7 +191,8 @@ class TestMultiTypeGradingAndStripping:
         assert res["question_grades"]["2"]["status"] == "auto_graded"
         assert res["question_grades"]["3"]["status"] == "pending_manual"
         assert res["question_grades"]["4"]["status"] == "pending_manual"
-        assert res["question_grades"]["5"]["status"] == "pending_manual"
+        # Phase 3 auto-grades coding questions that define test_cases
+        assert res["question_grades"]["5"]["status"] == "auto_graded"
 
         # Over-selecting wrong options never yields a negative score
         neg_clamp = exam_service.grade_exam_answers(

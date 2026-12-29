@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import ConfirmDialog from "../components/ConfirmDialog";
+import CodeEditor from "../components/CodeEditor";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -1284,22 +1285,49 @@ export default function Exam() {
               </div>
             ) : activeType === "coding" ? (
               <div className="form-field" style={{ marginBlockEnd: 0 }}>
-                <label htmlFor={`coding-answer-${current}`} className="question-prompt" style={{ display: "block", marginBottom: "0.75rem" }}>
+                <div className="question-prompt" style={{ marginBottom: "0.75rem" }}>
                   {activeQuestion.question}
-                </label>
-                <textarea
+                </div>
+                <CodeEditor
+                  key={`code-editor-${current}`}
                   id={`coding-answer-${current}`}
-                  className="form-textarea mono"
-                  rows={8}
-                  placeholder={activeMeta.starter_code || "// Write your solution here..."}
+                  label="Solution Code"
+                  language={activeMeta.language || "python"}
+                  starterCode={activeMeta.starter_code || ""}
+                  sampleTestCases={
+                    activeQuestion.sample_test_cases ||
+                    activeMeta.sample_test_cases ||
+                    activeMeta.test_cases ||
+                    []
+                  }
+                  hiddenTestCount={
+                    activeQuestion.hidden_test_count ?? activeMeta.hidden_test_count ?? 0
+                  }
                   value={
                     typeof answers[current] === "string"
                       ? answers[current]
-                      : answers[current]?.code || activeMeta.starter_code || ""
+                      : answers[current]?.code !== undefined
+                      ? answers[current].code
+                      : activeMeta.starter_code || ""
                   }
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    updateCurrentAnswer(val ? { code: val, language: activeMeta.language || "python" } : undefined);
+                  onChange={(nextCode) => {
+                    updateCurrentAnswer(
+                      nextCode !== ""
+                        ? { code: nextCode, language: activeMeta.language || "python" }
+                        : undefined
+                    );
+                  }}
+                  onRunTests={async (codeToRun, langToRun) => {
+                    return apiRequest(`/attempts/${encodeURIComponent(attemptId)}/run-code`, {
+                      method: "POST",
+                      body: {
+                        question_index: current,
+                        question_id: activeQuestion.id,
+                        language: langToRun,
+                        code: codeToRun,
+                      },
+                      onUnauthorized: () => navigate("/", { replace: true }),
+                    });
                   }}
                 />
               </div>

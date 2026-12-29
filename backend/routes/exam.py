@@ -15,12 +15,19 @@ from flask import Blueprint, g, jsonify, request
 from schemas import parse_end_exam, parse_start_exam
 from services import proctoring_service
 from services.auth_service import require_auth, user_owns_attempt
+from services.code_runner import (
+    MAX_CODE_BYTES,
+    CodeRunnerUnavailableError,
+    normalize_language,
+    run_code_test_cases,
+)
 from services.exam_service import (
     exam_exists,
     get_exam_metadata,
     get_exam_questions,
     grade_exam_answers,
     list_available_exams,
+    redact_hidden_test_results,
     validate_submission_attachments,
 )
 from services.rate_limiter import rate_limit
@@ -167,6 +174,118 @@ def save_attempt_draft_answers(attempt_id):
 
     save_draft_answers(attempt_id, answers)
     return jsonify({"status": "SAVED", "attempt_id": attempt_id, "saved_count": len(answers)})
+
+
+@exam_bp.route("/attempts/<int:attempt_id>/run-code", methods=["POST"])
+@require_auth
+@rate_limit(limit=20, window_seconds=60, scope="run_code")
+def run_attempt_sample_code(attempt_id):
+    owner = get_attempt_owner(attempt_id)
+    if owner is None:
+        return api_error(404, "NOT_FOUND", "Attempt not found")
+    if not user_owns_attempt(owner["user_id"], owner["account_id"]):
+        return api_error(403, "FORBIDDEN", "Access denied")
+    if owner["status"] != "ONGOING":
+        return api_error(409, "CONFLICT", "Cannot execute code for a closed exam attempt")
+    if Config.ENABLE_FACE_IDENTITY and not owner["face_registered"]:
+        return api_error(
+            403,
+            "FACE_VERIFICATION_REQUIRED",
+            "Complete identity verification before running code.",
+        )
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return api_error(400, "VALIDATION_ERROR", "Request body must be a JSON object")
+
+    code = body.get("code")
+    if not isinstance(code, str):
+        return api_error(400, "VALIDATION_ERROR", "code must be a string")
+    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        return api_error(
+            400,
+            "VALIDATION_ERROR",
+            f"code exceeds maximum allowed length of {MAX_CODE_BYTES // 1024} KB",
+        )
+
+    q_sig = inspect.signature(get_exam_questions).parameters
+    if "attempt_id" in q_sig or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in q_sig.values()
+    ):
+        questions = get_exam_questions(
+            owner["exam_id"], include_answers=True, attempt_id=attempt_id
+        )
+    else:
+        questions = get_exam_questions(owner["exam_id"], include_answers=True)
+
+    if not questions:
+        return api_error(404, "EXAM_NOT_FOUND", f"Exam '{owner['exam_id']}' not found")
+
+    target_q = None
+    raw_q_idx = body.get("question_index")
+    raw_q_id = body.get("question_id")
+
+    if raw_q_idx is not None and not isinstance(raw_q_idx, bool):
+        try:
+            q_idx = int(raw_q_idx)
+        except (TypeError, ValueError):
+            return api_error(400, "VALIDATION_ERROR", "question_index must be an integer")
+        if 0 <= q_idx < len(questions):
+            target_q = questions[q_idx]
+        else:
+            return api_error(404, "NOT_FOUND", "Question not found at question_index")
+    elif raw_q_id is not None and not isinstance(raw_q_id, bool):
+        try:
+            q_id = int(raw_q_id)
+        except (TypeError, ValueError):
+            return api_error(400, "VALIDATION_ERROR", "question_id must be an integer")
+        target_q = next((q for q in questions if q.get("id") == q_id), None)
+        if target_q is None:
+            return api_error(404, "NOT_FOUND", "Question not found for question_id")
+    else:
+        return api_error(
+            400, "VALIDATION_ERROR", "question_index or question_id is required"
+        )
+
+    if (target_q.get("question_type") or "mcq_single") != "coding":
+        return api_error(400, "VALIDATION_ERROR", "Target question is not a coding question")
+
+    meta = target_q.get("metadata") or {}
+    raw_lang = body.get("language") or meta.get("language") or "python"
+    try:
+        canonical_lang = normalize_language(raw_lang)
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    raw_tcs = meta.get("test_cases") if isinstance(meta.get("test_cases"), list) else []
+    sample_tcs = [
+        tc
+        for tc in raw_tcs
+        if isinstance(tc, dict) and not tc.get("is_hidden") and not tc.get("hidden")
+    ]
+    hidden_count = sum(
+        1
+        for tc in raw_tcs
+        if isinstance(tc, dict) and (tc.get("is_hidden") or tc.get("hidden"))
+    )
+
+    try:
+        run_res = run_code_test_cases(
+            language=canonical_lang,
+            source_code=code,
+            test_cases=sample_tcs,
+            include_hidden=False,
+        )
+    except CodeRunnerUnavailableError as exc:
+        return api_error(503, "CODE_RUNNER_UNAVAILABLE", str(exc))
+    except ValueError as exc:
+        return api_error(400, "VALIDATION_ERROR", str(exc))
+
+    return jsonify({
+        **run_res,
+        "language": canonical_lang,
+        "hidden_test_count": hidden_count,
+    })
 
 
 @exam_bp.route("/start-exam", methods=["POST"])
@@ -394,5 +513,5 @@ def end_exam():
 
     proctoring_service.clear_attempt_state(payload.attempt_id)
     if exam_result is not None:
-        result["exam_result"] = exam_result
+        result["exam_result"] = redact_hidden_test_results(exam_result)
     return jsonify(result)

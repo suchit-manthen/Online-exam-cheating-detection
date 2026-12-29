@@ -16,6 +16,7 @@ from threading import Lock
 from psycopg2 import errors as pg_errors
 
 from db.connection import db_cursor
+from services.code_runner import CodeRunnerUnavailableError, run_code_test_cases
 
 logger = logging.getLogger(__name__)
 
@@ -399,12 +400,27 @@ def _strip_answer_keys(question):
     meta = copy.deepcopy(cleaned.get("metadata") or {})
     for secret_key in SECRET_METADATA_KEYS:
         meta.pop(secret_key, None)
-    if isinstance(meta.get("test_cases"), list):
-        meta["test_cases"] = [
+    raw_tcs = meta.get("test_cases")
+    if isinstance(raw_tcs, list):
+        sample_tcs = [
             tc
-            for tc in meta["test_cases"]
+            for tc in raw_tcs
             if isinstance(tc, dict) and not tc.get("is_hidden") and not tc.get("hidden")
         ]
+        hidden_count = sum(
+            1
+            for tc in raw_tcs
+            if isinstance(tc, dict) and (tc.get("is_hidden") or tc.get("hidden"))
+        )
+        meta["test_cases"] = sample_tcs
+        if cleaned.get("question_type") == "coding":
+            meta["sample_test_cases"] = copy.deepcopy(sample_tcs)
+            meta["hidden_test_count"] = hidden_count
+            cleaned["sample_test_cases"] = copy.deepcopy(sample_tcs)
+            cleaned["hidden_test_count"] = hidden_count
+    elif cleaned.get("question_type") == "coding":
+        cleaned["sample_test_cases"] = []
+        cleaned["hidden_test_count"] = 0
     cleaned["metadata"] = meta
     return cleaned
 
@@ -693,7 +709,23 @@ def _validate_exam_payload(
             tcs = q.get("test_cases") if q.get("test_cases") is not None else meta.get("test_cases", [])
             if not isinstance(tcs, list):
                 raise ValueError(f"Question {idx + 1} test_cases must be a list")
-            meta["test_cases"] = [tc for tc in tcs if isinstance(tc, dict)]
+            cleaned_tcs = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                try:
+                    w_val = float(tc.get("weight", 1.0) if tc.get("weight") is not None else 1.0)
+                except (TypeError, ValueError):
+                    w_val = 1.0
+                if w_val <= 0:
+                    w_val = 1.0
+                cleaned_tcs.append({
+                    "input": str(tc.get("input") or ""),
+                    "expected_output": str(tc.get("expected_output") or ""),
+                    "is_hidden": bool(tc.get("is_hidden") or tc.get("hidden")),
+                    "weight": w_val,
+                })
+            meta["test_cases"] = cleaned_tcs
             normalized_questions.append((prompt, [], None, q_type, points, meta))
 
     if not normalized_questions:
@@ -960,6 +992,7 @@ def grade_exam_answers(exam_id, answers, attempt_id=None):
         q_earned = 0.0
         q_status = "auto_graded"
         feedback = ""
+        test_results_summary = None
 
         if q_type == "mcq_single":
             if _is_int_like(raw_ans):
@@ -1039,15 +1072,73 @@ def grade_exam_answers(exam_id, answers, attempt_id=None):
 
         elif q_type == "coding":
             if isinstance(raw_ans, dict):
-                if str(raw_ans.get("code") or "").strip():
-                    answered += 1
-            elif isinstance(raw_ans, str) and raw_ans.strip():
+                code = str(raw_ans.get("code") or "")
+                ans_lang = str(raw_ans.get("language") or "").strip()
+            elif isinstance(raw_ans, str):
+                code = raw_ans
+                ans_lang = ""
+            else:
+                code = ""
+                ans_lang = ""
+            if code.strip():
                 answered += 1
-            q_status = "pending_manual"
-            has_pending_manual = True
+
+            meta = q.get("metadata") or {}
+            raw_tcs = meta.get("test_cases") if isinstance(meta.get("test_cases"), list) else []
+            test_cases = [tc for tc in raw_tcs if isinstance(tc, dict)]
+
+            if not test_cases:
+                q_status = "pending_manual"
+                has_pending_manual = True
+            elif not code.strip():
+                q_status = "auto_graded"
+                q_earned = 0.0
+                feedback = "No code submitted"
+                test_results_summary = {
+                    "backend": "none",
+                    "passed": 0,
+                    "total": len(test_cases),
+                    "earned_weight": 0.0,
+                    "total_weight": float(
+                        sum(float(tc.get("weight", 1.0) or 1.0) for tc in test_cases)
+                    ),
+                    "results": [],
+                }
+            else:
+                language = ans_lang or str(meta.get("language") or "python").strip() or "python"
+                try:
+                    run_res = run_code_test_cases(
+                        language=language,
+                        source_code=code,
+                        test_cases=test_cases,
+                        include_hidden=True,
+                    )
+                    total_w = float(run_res.get("total_weight") or 0.0)
+                    earned_w = float(run_res.get("earned_weight") or 0.0)
+                    passed_cnt = int(run_res.get("passed") or 0)
+                    total_cnt = int(run_res.get("total") or len(test_cases))
+                    if total_w > 0:
+                        q_earned = round((earned_w / total_w) * q_points, 2)
+                    elif total_cnt > 0:
+                        q_earned = round((passed_cnt / total_cnt) * q_points, 2)
+                    if total_cnt > 0 and passed_cnt == total_cnt:
+                        correct += 1
+                    q_status = "auto_graded"
+                    feedback = f"Passed {passed_cnt}/{total_cnt} test case(s)"
+                    test_results_summary = run_res
+                except (CodeRunnerUnavailableError, ValueError) as exc:
+                    logger.warning(
+                        "Coding auto-grader unavailable for exam %s question %s (%s); falling back to manual review",
+                        exam_id,
+                        idx,
+                        exc,
+                    )
+                    q_status = "pending_manual"
+                    has_pending_manual = True
+                    feedback = "Auto-grader unavailable; queued for manual review"
 
         earned_points += q_earned
-        question_grades[str(idx)] = {
+        grade_entry = {
             "question_id": q.get("id"),
             "question_type": q_type,
             "earned_points": round(q_earned, 2),
@@ -1055,6 +1146,9 @@ def grade_exam_answers(exam_id, answers, attempt_id=None):
             "status": q_status,
             "feedback": feedback,
         }
+        if test_results_summary is not None:
+            grade_entry["test_results"] = test_results_summary
+        question_grades[str(idx)] = grade_entry
 
     total = len(questions)
     earned_points = round(earned_points, 2)
@@ -1072,3 +1166,34 @@ def grade_exam_answers(exam_id, answers, attempt_id=None):
         "grading_status": grading_status,
         "question_grades": question_grades,
     }
+
+
+def redact_hidden_test_results(exam_result):
+    """Return a student-safe copy of exam_result with hidden test inputs/outputs removed."""
+    if not isinstance(exam_result, dict):
+        return exam_result
+    safe = copy.deepcopy(exam_result)
+    q_grades = safe.get("question_grades")
+    if not isinstance(q_grades, dict):
+        return safe
+    for grade in q_grades.values():
+        if not isinstance(grade, dict):
+            continue
+        tr = grade.get("test_results")
+        if isinstance(tr, dict) and isinstance(tr.get("results"), list):
+            cleaned_results = []
+            for item in tr["results"]:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("is_hidden"):
+                    cleaned_results.append({
+                        "index": item.get("index"),
+                        "passed": bool(item.get("passed")),
+                        "is_hidden": True,
+                        "status": item.get("status"),
+                        "runtime_ms": item.get("runtime_ms"),
+                    })
+                else:
+                    cleaned_results.append(item)
+            tr["results"] = cleaned_results
+    return safe

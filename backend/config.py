@@ -263,6 +263,19 @@ class Config:
     # Optional Redis URL (enables distributed RedisStateStore & RedisSlidingWindowRateLimiter)
     REDIS_URL = os.environ.get("REDIS_URL")
 
+    # Sandboxed coding execution & auto-grading (Phase 3)
+    CODE_RUNNER_BACKEND = (os.environ.get("CODE_RUNNER_BACKEND") or "auto").strip().lower() or "auto"
+    JUDGE0_URL = (os.environ.get("JUDGE0_URL") or "").strip().rstrip("/") or None
+    JUDGE0_API_KEY = (os.environ.get("JUDGE0_API_KEY") or "").strip() or None
+    PISTON_URL = (os.environ.get("PISTON_URL") or "").strip().rstrip("/") or None
+    CODE_EXECUTION_TIMEOUT_SECONDS = _parse_float(
+        os.environ.get("CODE_EXECUTION_TIMEOUT_SECONDS"), 3.0
+    )
+    CODE_MAX_OUTPUT_BYTES = _parse_int(os.environ.get("CODE_MAX_OUTPUT_BYTES"), 16384)
+    ALLOW_LOCAL_CODE_SANDBOX = _parse_bool(
+        os.environ.get("ALLOW_LOCAL_CODE_SANDBOX"), default=False
+    )
+
 
 # Backwards-compatible module-level export
 DATABASE_URL = Config.DATABASE_URL

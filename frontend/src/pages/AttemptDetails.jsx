@@ -855,7 +855,18 @@ export default function AttemptDetails() {
                       }}
                     >
                       <strong>Student Answer: </strong>
-                      <span>{renderedAnswer}</span>
+                      {qType === "coding" ? (
+                        <>
+                          {(rawAns?.language || qObj?.metadata?.language) && (
+                            <span className="badge badge--neutral mono" style={{ marginLeft: "0.4rem" }}>
+                              {rawAns?.language || qObj?.metadata?.language}
+                            </span>
+                          )}
+                          <pre className="code-response-block mono">{renderedAnswer}</pre>
+                        </>
+                      ) : (
+                        <span>{renderedAnswer}</span>
+                      )}
                       {qType === "exercise_upload" && rawAns?.file_name && (
                         <div style={{ marginTop: "0.4rem" }}>
                           <span className="mono" style={{ fontSize: "0.8rem" }}>
@@ -875,6 +886,55 @@ export default function AttemptDetails() {
                         </div>
                       )}
                     </div>
+
+                    {qType === "coding" && gMeta?.test_results && (
+                      <div className="code-test-results" style={{ marginTop: "0.25rem" }}>
+                        <div className="code-test-summary" style={{ marginBottom: "0.4rem" }}>
+                          <strong className="mono" style={{ fontSize: "0.8125rem" }}>
+                            Test Results: {gMeta.test_results.passed ?? 0} /{" "}
+                            {gMeta.test_results.total ?? 0} passed
+                          </strong>
+                          {gMeta.test_results.backend && (
+                            <span className="badge badge--neutral mono">
+                              {gMeta.test_results.backend}
+                            </span>
+                          )}
+                        </div>
+                        {Array.isArray(gMeta.test_results.results) &&
+                          gMeta.test_results.results.length > 0 && (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                              {gMeta.test_results.results.map((tcRes, tcIdx) => {
+                                const st = String(
+                                  tcRes.status || (tcRes.passed ? "PASSED" : "FAILED")
+                                ).toUpperCase();
+                                const badgeCls =
+                                  st === "PASSED"
+                                    ? "badge--completed"
+                                    : st === "TIMEOUT"
+                                    ? "badge--flagged"
+                                    : "badge--terminated";
+                                return (
+                                  <span
+                                    key={tcRes.index ?? tcIdx}
+                                    className={`badge ${badgeCls} mono`}
+                                    title={
+                                      tcRes.stderr
+                                        ? tcRes.stderr
+                                        : `Expected: ${tcRes.expected_output ?? ""} | Actual: ${tcRes.stdout ?? ""}`
+                                    }
+                                  >
+                                    Test #{(tcRes.index ?? tcIdx) + 1}: {st}
+                                    {tcRes.is_hidden ? " (Hidden)" : ""}
+                                    {typeof tcRes.runtime_ms === "number"
+                                      ? ` • ${tcRes.runtime_ms}ms`
+                                      : ""}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                      </div>
+                    )}
 
                     {qObj?.metadata?.rubric && (
                       <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>

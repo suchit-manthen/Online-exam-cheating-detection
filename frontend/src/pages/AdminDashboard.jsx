@@ -385,6 +385,53 @@ export default function AdminDashboard() {
     }));
   };
 
+  const handleAddTestCase = (uid) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid) return q;
+        const currentCases = Array.isArray(q.test_cases) ? q.test_cases : [];
+        return {
+          ...q,
+          test_cases: [
+            ...currentCases,
+            { input: "", expected_output: "", is_hidden: false, weight: 1 },
+          ],
+        };
+      }),
+    }));
+  };
+
+  const handleRemoveTestCase = (uid, tcIdx) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid) return q;
+        const currentCases = Array.isArray(q.test_cases) ? q.test_cases : [];
+        return {
+          ...q,
+          test_cases: currentCases.filter((_, idx) => idx !== tcIdx),
+        };
+      }),
+    }));
+  };
+
+  const handleTestCaseChange = (uid, tcIdx, field, value) => {
+    setExamForm((prev) => ({
+      ...prev,
+      questions: prev.questions.map((q) => {
+        if (q.uid !== uid) return q;
+        const currentCases = Array.isArray(q.test_cases) ? q.test_cases : [];
+        return {
+          ...q,
+          test_cases: currentCases.map((tc, idx) =>
+            idx === tcIdx ? { ...tc, [field]: value } : tc
+          ),
+        };
+      }),
+    }));
+  };
+
   const handleToggleCorrectIndex = (uid, optIdx) => {
     setExamForm((prev) => ({
       ...prev,
@@ -1333,7 +1380,7 @@ export default function AdminDashboard() {
                             <option value="mcq_multi">Multi-Select (MCQ)</option>
                             <option value="short_answer">Short Answer</option>
                             <option value="exercise_upload">Exercise Upload</option>
-                            <option value="coding">Coding (Schema Ready)</option>
+                            <option value="coding">Coding (Auto-Graded)</option>
                           </select>
 
                           <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8125rem" }}>
@@ -1632,14 +1679,19 @@ export default function AdminDashboard() {
                             <label htmlFor={`lang-${q.uid}`} className="form-label">
                               Language
                             </label>
-                            <input
+                            <select
                               id={`lang-${q.uid}`}
-                              className="form-input mono"
+                              className="form-select mono"
                               value={q.language || "python"}
                               onChange={(e) =>
                                 handleQuestionFieldChange(q.uid, "language", e.target.value)
                               }
-                            />
+                            >
+                              <option value="python">python</option>
+                              <option value="javascript">javascript</option>
+                              <option value="java">java</option>
+                              <option value="cpp">cpp</option>
+                            </select>
                           </div>
                           <div className="form-field" style={{ marginBlockEnd: 0 }}>
                             <label htmlFor={`starter-${q.uid}`} className="form-label">
@@ -1648,12 +1700,131 @@ export default function AdminDashboard() {
                             <textarea
                               id={`starter-${q.uid}`}
                               className="form-textarea mono"
-                              rows={3}
+                              rows={4}
+                              placeholder={"def solve():\n    pass"}
                               value={q.starter_code || ""}
                               onChange={(e) =>
                                 handleQuestionFieldChange(q.uid, "starter_code", e.target.value)
                               }
                             />
+                          </div>
+
+                          <div style={{ display: "grid", gap: "0.625rem" }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: "0.5rem",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span className="form-label" style={{ margin: 0 }}>
+                                Test Cases ({(q.test_cases || []).length})
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn--secondary btn--sm"
+                                onClick={() => handleAddTestCase(q.uid)}
+                              >
+                                <PlusIcon size={14} />
+                                <span>Add Test Case</span>
+                              </button>
+                            </div>
+
+                            {(q.test_cases || []).length === 0 ? (
+                              <span className="form-hint">
+                                No test cases added yet. Questions without test cases will require manual grading.
+                              </span>
+                            ) : (
+                              (q.test_cases || []).map((tc, tcIdx) => (
+                                <div key={`${q.uid}-tc-${tcIdx}`} className="code-test-card">
+                                  <div className="code-test-card-header">
+                                    <span className="badge badge--neutral mono">
+                                      Test Case #{tcIdx + 1}
+                                    </span>
+                                    <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                                      <label
+                                        style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          gap: "0.35rem",
+                                          fontSize: "0.8125rem",
+                                        }}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(tc.is_hidden)}
+                                          aria-label={`Question ${qIdx + 1} Test Case ${tcIdx + 1} Hidden`}
+                                          onChange={(e) =>
+                                            handleTestCaseChange(
+                                              q.uid,
+                                              tcIdx,
+                                              "is_hidden",
+                                              e.target.checked
+                                            )
+                                          }
+                                        />
+                                        <span>Hidden</span>
+                                      </label>
+                                      <button
+                                        type="button"
+                                        className="btn btn--ghost btn--sm"
+                                        onClick={() => handleRemoveTestCase(q.uid, tcIdx)}
+                                        aria-label={`Remove Test Case ${tcIdx + 1} from Question ${qIdx + 1}`}
+                                      >
+                                        <TrashIcon size={14} />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="code-io-grid">
+                                    <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                                      <label
+                                        htmlFor={`tc-in-${q.uid}-${tcIdx}`}
+                                        className="form-label"
+                                      >
+                                        Input (stdin)
+                                      </label>
+                                      <textarea
+                                        id={`tc-in-${q.uid}-${tcIdx}`}
+                                        className="form-textarea mono"
+                                        rows={2}
+                                        aria-label={`Question ${qIdx + 1} Test Case ${tcIdx + 1} Input`}
+                                        value={tc.input || ""}
+                                        onChange={(e) =>
+                                          handleTestCaseChange(q.uid, tcIdx, "input", e.target.value)
+                                        }
+                                      />
+                                    </div>
+
+                                    <div className="form-field" style={{ marginBlockEnd: 0 }}>
+                                      <label
+                                        htmlFor={`tc-out-${q.uid}-${tcIdx}`}
+                                        className="form-label"
+                                      >
+                                        Expected Output (stdout)
+                                      </label>
+                                      <textarea
+                                        id={`tc-out-${q.uid}-${tcIdx}`}
+                                        className="form-textarea mono"
+                                        rows={2}
+                                        aria-label={`Question ${qIdx + 1} Test Case ${tcIdx + 1} Expected Output`}
+                                        value={tc.expected_output || ""}
+                                        onChange={(e) =>
+                                          handleTestCaseChange(
+                                            q.uid,
+                                            tcIdx,
+                                            "expected_output",
+                                            e.target.value
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              ))
+                            )}
                           </div>
                         </div>
                       )}
