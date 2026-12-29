@@ -276,6 +276,14 @@ class Config:
         os.environ.get("ALLOW_LOCAL_CODE_SANDBOX"), default=False
     )
 
+    # LTI 1.3 LMS Integration (Phase 5)
+    LTI_TOOL_PRIVATE_KEY_PEM = (os.environ.get("LTI_TOOL_PRIVATE_KEY_PEM") or "").strip() or None
+    LTI_TOOL_KEY_ID = (os.environ.get("LTI_TOOL_KEY_ID") or "").strip() or None
+    FRONTEND_BASE_URL = (
+        (os.environ.get("FRONTEND_BASE_URL") or "http://localhost:5173").strip().rstrip("/")
+        or "http://localhost:5173"
+    )
+
 
 # Backwards-compatible module-level export
 DATABASE_URL = Config.DATABASE_URL

@@ -1,4 +1,5 @@
 import inspect
+import logging
 from datetime import UTC, datetime, timedelta
 
 from config import Config
@@ -514,4 +515,20 @@ def end_exam():
     proctoring_service.clear_attempt_state(payload.attempt_id)
     if exam_result is not None:
         result["exam_result"] = redact_hidden_test_results(exam_result)
+        try:
+            from services.lti_service import sync_lti_grade
+
+            sync_lti_grade(
+                attempt_id=payload.attempt_id,
+                score_given=exam_result.get("earned_points", exam_result.get("correct", 0)),
+                score_maximum=exam_result.get("max_points", exam_result.get("total", 0)),
+                proctoring_status=result.get("status", "COMPLETED"),
+                grading_status=exam_result.get("grading_status", "graded"),
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "LTI grade sync hook failed safely on /end-exam for attempt %s: %s",
+                payload.attempt_id,
+                exc,
+            )
     return jsonify(result)

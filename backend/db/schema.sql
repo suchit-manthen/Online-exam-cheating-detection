@@ -318,3 +318,48 @@ ALTER TABLE exam_attempts
 CREATE INDEX IF NOT EXISTS idx_exam_attempts_partner_id
     ON exam_attempts (partner_id)
     WHERE partner_id IS NOT NULL;
+
+-- =============================================================================
+-- Phase 5: LMS Integration — LTI 1.3 Platforms & Launches (OIDC + AGS)
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS lti_platforms (
+    id              SERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    issuer          TEXT NOT NULL,
+    client_id       TEXT NOT NULL,
+    deployment_id   TEXT NOT NULL,
+    auth_login_url  TEXT NOT NULL,
+    auth_token_url  TEXT NOT NULL,
+    jwks_url        TEXT NOT NULL,
+    default_exam_id TEXT REFERENCES exams(id) ON DELETE SET NULL,
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (issuer, client_id, deployment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lti_platforms_issuer_active
+    ON lti_platforms (issuer, is_active);
+
+CREATE TABLE IF NOT EXISTS lti_launches (
+    id                SERIAL PRIMARY KEY,
+    platform_id       INTEGER NOT NULL REFERENCES lti_platforms(id) ON DELETE CASCADE,
+    attempt_id        INTEGER REFERENCES exam_attempts(id) ON DELETE SET NULL,
+    lms_user_sub      TEXT NOT NULL,
+    lms_user_email    TEXT,
+    lms_roles         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    resource_link_id  TEXT,
+    ags_lineitem_url  TEXT,
+    ags_scope         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    grade_sync_status TEXT NOT NULL DEFAULT 'not_applicable',
+    grade_sync_error  TEXT,
+    grade_synced_at   TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lti_launches_attempt_id
+    ON lti_launches (attempt_id)
+    WHERE attempt_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_lti_launches_created_at
+    ON lti_launches (created_at DESC, id DESC);

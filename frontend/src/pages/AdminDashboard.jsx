@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import AppHeader from "../components/AppHeader";
 import ConfirmDialog from "../components/ConfirmDialog";
 import ExamImportModal from "../components/ExamImportModal";
+import LtiPlatformsModal from "../components/LtiPlatformsModal";
 import PartnerIntegrationsModal from "../components/PartnerIntegrationsModal";
 import {
   AlertTriangleIcon,
@@ -126,6 +127,7 @@ export default function AdminDashboard() {
   const [pendingForceUpdate, setPendingForceUpdate] = useState(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [partnerModalOpen, setPartnerModalOpen] = useState(false);
+  const [ltiModalOpen, setLtiModalOpen] = useState(false);
 
   // Server-paginated attempts & global KPI state
   const [attempts, setAttempts] = useState([]);
@@ -992,6 +994,13 @@ export default function AdminDashboard() {
               onClick={() => setPartnerModalOpen(true)}
             >
               Partner API &amp; SDK
+            </button>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => setLtiModalOpen(true)}
+            >
+              LMS / LTI 1.3
             </button>
             <button
               type="button"
@@ -2207,6 +2216,15 @@ export default function AdminDashboard() {
         <PartnerIntegrationsModal
           open={partnerModalOpen}
           onClose={() => setPartnerModalOpen(false)}
+          onUnauthorized={() => navigate("/", { replace: true })}
+        />
+      )}
+      {/* LMS / LTI 1.3 MODAL */}
+      {ltiModalOpen && (
+        <LtiPlatformsModal
+          open={ltiModalOpen}
+          exams={exams}
+          onClose={() => setLtiModalOpen(false)}
           onUnauthorized={() => navigate("/", { replace: true })}
         />
       )}

@@ -5,6 +5,7 @@ import FaceVerify from "./pages/FaceVerify";
 import Exam from "./pages/Exam";
 import AdminDashboard from "./pages/AdminDashboard";
 import AttemptDetails from "./pages/AttemptDetails";
+import LtiCallback from "./pages/LtiCallback";
 import SharedReport from "./pages/SharedReport";
 
 function App() {
@@ -52,6 +53,7 @@ function App() {
         }
       />
       <Route path="/report/:token" element={<SharedReport />} />
+      <Route path="/lti/callback" element={<LtiCallback />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

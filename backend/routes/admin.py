@@ -256,6 +256,25 @@ def admin_grade_attempt(attempt_id):
     if updated is None:
         return api_error(404, "NOT_FOUND", "Submission not found for this attempt")
 
+    sub = (updated.get("attempt") or {}).get("submission")
+    if sub is not None:
+        try:
+            from services.lti_service import sync_lti_grade
+
+            sync_lti_grade(
+                attempt_id=attempt_id,
+                score_given=sub.get("earned_points", sub.get("score", 0)),
+                score_maximum=sub.get("max_points", sub.get("total_questions", 0)),
+                proctoring_status=(updated.get("attempt") or {}).get("status", "COMPLETED"),
+                grading_status=sub.get("grading_status", "graded"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "LTI grade sync hook failed safely on manual grade for attempt %s: %s",
+                attempt_id,
+                exc,
+            )
+
     return jsonify(updated)
 
 

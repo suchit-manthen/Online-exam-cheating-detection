@@ -16,6 +16,7 @@ from routes.auth import auth_bp
 from routes.exam import exam_bp
 from routes.face_auth import bp as face_auth_bp
 from routes.frontend_events import frontend_bp
+from routes.lti import lti_bp
 from routes.partner import partner_bp
 from routes.proctoring import proctoring_bp
 from schemas import ValidationError
@@ -121,7 +122,7 @@ def create_app(config_class=Config):
         if app.config.get("IS_PRODUCTION"):
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam", "/attempts", "/api/v1/partner")):
+        if request.path.startswith(("/auth", "/admin", "/exams", "/start-exam", "/end-exam", "/attempts", "/api/v1/partner", "/lti/login", "/lti/launch")):
             response.headers["Cache-Control"] = "no-store"
 
         return response
@@ -175,6 +176,7 @@ def create_app(config_class=Config):
     app.register_blueprint(admin_bp)
     app.register_blueprint(face_auth_bp)
     app.register_blueprint(partner_bp)
+    app.register_blueprint(lti_bp)
 
     return app
 
