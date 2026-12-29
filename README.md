@@ -1,10 +1,19 @@
-# SecureExam — AI-Based Online Exam Proctoring System
+# SecureExam — AI Online Exam Proctoring & Multi-Format Assessment Platform
 
-An enterprise-grade, AI-powered online examination and proctoring platform built with **Flask + PostgreSQL 16 + Redis 7 + MediaPipe + YOLO11 + DeepFace (Facenet512)** on the backend and **React 19 + Vite 7** on the frontend.
+An end-to-end, enterprise-ready online examination and AI proctoring platform built with **Flask + PostgreSQL 16 + Redis 7 + MediaPipe + YOLO11 + DeepFace (Facenet512)** on the backend and **React 19 + Vite 7** on the frontend.
 
-> **Deployment:** Configure your live URLs once deployed (see [DEPLOYMENT.md](./DEPLOYMENT.md)).
-> - Frontend (Vercel): _`<your-frontend-url>`_
-> - Backend Health (Render): _`<your-backend-url>/health`_
+> ### Live Deployment
+> - **Live Web App (Vercel):** https://secureexam-psi.vercel.app
+> - **Backend Health (Render):** https://secureexam-api-xi1y.onrender.com/health
+> - **Database Readiness (Neon PostgreSQL 16):** https://secureexam-api-xi1y.onrender.com/ready
+>
+> **30-Second Reviewer Tour (No Account Setup Required):**
+> Open **https://secureexam-psi.vercel.app** and use the **1-click demo buttons** on the landing page:
+> 1. **Try Student Exam (1-Click Demo)** — Take the 8-question **Full-Stack & Algorithms Practical Assessment** (MCQs, multi-select, short/long answers, Python/JS coding with live sample test runner, and exercise upload). No webcam handy? Click **No webcam? Continue with Demo Camera** on check-in.
+> 2. **Explore Admin Console** — Inspect pre-seeded sessions (`Completed`, `Flagged`, `Terminated`) with photorealistic violation snapshots, the **Pending Grading Queue**, **Bulk Importer**, **Partner SDK & Webhooks**, **LMS / LTI 1.3**, **Organizations & Privacy**, and **HMAC-SHA256 Integrity Seals**.
+> 3. **Inspect Sample Signed Audit Report** — View a public, tamper-evident shareable report (`/report/:token`) in one click.
+>
+> *(Note: The live demo backend runs on Render's free 512 MB tier using `requirements-render-free.txt` with real MediaPipe FaceMesh 3D pose & liveness; it may take ~20–30s to wake after 15 minutes of inactivity. Full YOLO11 + DeepFace runs in 2 GB+ Docker/Standard deployments.)*
 
 ---
 
@@ -12,60 +21,57 @@ An enterprise-grade, AI-powered online examination and proctoring platform built
 
 ```mermaid
 flowchart LR
-    UI["React 19 SPA (Vite)"] -->|"PyJWT Bearer / REST"| API["Flask Blueprints (Gunicorn)"]
-    API -->|"Cooldowns, Counters, Revoked JTIs, Rate Limits"| Redis[("Redis 7 StateStore (InMemory fallback)")]
-    API -->|"Parameterized SQL + SELECT ... FOR UPDATE"| DB[("PostgreSQL 16 (Fork-Safe Pool)")]
-    API -->|"s3key Presigned Snapshots"| S3[("S3 / R2 Evidence Storage (Data-URI fallback)")]
-    API -->|"Lazy, Per-Thread Inference"| CV["CV Pipeline"]
-    CV --> Face["MediaPipe FaceMesh 3D Pose + Liveness (Haar lite fallback)"]
+    UI["React 19 SPA / Embeddable JS SDK"] -->|"PyJWT Bearer · Edge Heartbeat · REST"| API["Flask Blueprints (Gunicorn)"]
+    LMS["Canvas · Moodle · Blackboard"] -->|"LTI 1.3 OIDC / RS256 / AGS"| API
+    API -->|"Cooldowns · Rate Limits · Nonces"| Redis[("Redis 7 StateStore (InMemory fallback)")]
+    API -->|"Parameterized SQL · FOR UPDATE · Keepalive Pool"| DB[("PostgreSQL 16 (Neon / Docker)")]
+    API -->|"s3key Presigned Snapshots · GDPR Purge"| S3[("S3 / R2 Storage (WebP Data-URI fallback)")]
+    API -->|"HMAC-SHA256 Signed Webhooks"| Partner["External Exam Platforms"]
+    API -->|"Lazy Per-Thread Inference"| CV["AI Proctoring & Sandbox"]
+    CV --> Face["MediaPipe FaceMesh (3D Pose · Gaze · EAR Liveness)"]
     CV --> Phone["YOLO11 Phone Detector"]
-    CV --> ID["DeepFace Facenet512 (BGR)"]
+    CV --> ID["DeepFace Facenet512"]
+    CV --> Code["Sandboxed Code Runner (Judge0 / Piston / Local)"]
 ```
 
 ---
 
-## Key Capabilities
+## Key Engineering Highlights
 
-### Security, Authentication & Session Integrity
-- **Production-grade JWT authentication (`PyJWT`, HS256)** with `jti`, `iss`, `iat`, and `exp` claims (`POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/refresh`, `GET /auth/me`), fail-fast 32+ character `JWT_SECRET_KEY` validation in production, and 8+ character registration password enforcement.
-- **Server-side token revocation:** `POST /auth/logout` immediately revokes the token's `jti` in both `StateStore`/Redis and PostgreSQL (`revoked_tokens`).
-- **Role-based access control (`student` vs `admin`)** and **cross-exam isolation**: every exam, question, frame, and telemetry route verifies attempt ownership, `ONGOING` status, face check-in completion, and exact `exam_id` match.
-- **Anti-cheat enforcement:** server-authoritative exam deadlines (`expires_at` + grace window), retake blocking on `TERMINATED` attempts, configurable `MAX_ATTEMPTS_PER_EXAM` (`5`), minimum webcam telemetry coverage enforcement (`MIN_FRAME_COVERAGE_SECONDS_PER_FRAME=15`, auto-flagging `LOW_TELEMETRY_COVERAGE`), and cumulative server-side fullscreen strike termination (`>= 3` exits).
-- **Client lockdown:** F5-resistant fullscreen guard, right-click blocking (`RIGHT_CLICK_ATTEMPT`), DevTools shortcut/dimension detection (`DEVTOOLS_OPEN`), tab/window blur monitoring, clipboard blocking, `pagehide` keepalive telemetry, and crash-resilient draft autosave (`PUT /attempts/<id>/answers`).
+### 1. False-Positive-Resistant AI Proctoring
+- **Personal Neutral Baseline + Clamped EMA Adaptation:** Records each candidate's resting head yaw/pitch at check-in and slowly adapts via an Exponential Moving Average (`|yaw| <= 0.12`, clamped so gradual sideways leaning cannot game the detector).
+- **Wall-Clock Dwell & Brief-Occlusion Filtering:** Requires real elapsed dwell time (`3.0s` head turn, `4.0s` no-face, `4.5s` eye gaze in `balanced` profile) so natural 1–2s fidgets, head scratches, or eye rubs trigger **zero** false warnings.
+- **Active-UI Gaze Suppression & Screen-Edge Calibration:** Tracks pointer/keyboard interaction (`ui_active`) so reading across options never triggers false `GAZE_LEFT`/`GAZE_RIGHT` alerts, and supports optional screen-edge gaze calibration.
+- **Hard vs. Soft Violation Split:** Soft behavioral signals (`LOOKING_*`, `GAZE_*`, `NO_FACE`) capture timestamped WebP evidence snapshots and can mark a session **`FLAGGED`** for human proctor review—**never** auto-terminating an honest student on posture alone. Only hard integrity breaches (`PHONE_DETECTED`, `MULTIPLE_FACES`, `FACE_MISMATCH`, fullscreen exit strikes, DevTools/clipboard/tab breaches reaching the hard risk limit) can auto-terminate.
+- **Multi-Frame Anti-Spoofing Liveness:** Captures spaced check-in frames to reject static photos/replayed streams via inter-frame pixel MAD, Laplacian sharpness, glare checks, and Eye Aspect Ratio (EAR) blink/landmark micro-motion scoring.
+- **Hybrid Edge-AI Heartbeat Mode:** Supports `mode="edge_heartbeat"` on `POST /analyze-frame` (when `VITE_ENABLE_EDGE_VISION=true`) to log clean telemetry heartbeats without heavy server CV cost while still uploading full frames periodically and on anomalies.
 
-### AI Proctoring & Multi-Frame Liveness
-- **Configurable Proctoring Profiles (`PROCTORING_PROFILE=balanced`):** switch between `relaxed`, `balanced`, and `strict` sensitivity profiles (with fine-grained env overrides such as `PHONE_CONFIDENCE=0.45`).
-- **Multi-frame anti-spoofing liveness check-in (`ENABLE_LIVENESS_CHECK=true`):** captures spaced enrollment frames to reject static/replayed images via inter-frame MAD motion analysis, Laplacian blur/sharpness checks, brightness/glare validation, and Eye Aspect Ratio (EAR) / landmark micro-motion scoring.
-- **True parallel MediaPipe FaceMesh (`threading.local()`):** per-thread `FaceMesh` + `FaceDetection` instances eliminate cross-thread lock contention while computing face count, 3D `solvePnP` head pitch (`LOOKING_DOWN`), distance-normalized yaw (`LOOKING_AWAY`), and bilateral iris gaze (`GAZE_LEFT` / `GAZE_RIGHT`).
-- **YOLO11 prohibited-object detection:** detects mobile phones (`PHONE_CONFIDENCE=0.45` in `balanced` profile, `PHONE_IMGSZ=416`, configurable `PROHIBITED_CLASSES=67`).
-- **Honest biometric identity verification (`DeepFace` Facenet512):** continuous cosine-distance verification against enrollment embeddings in native OpenCV BGR space. In 512 MB lite deployments without neural recognition libraries, the API honestly reports `identity_tracking: "unavailable_lite_mode"` (presence-only tracking, never fake color-histogram matching).
-- **Visual evidence snapshots:** captures annotated violation thumbnails on high-severity events (`PHONE_DETECTED`, `MULTIPLE_FACES`, `IDENTITY_MISMATCH_WARNING`, `FACE_MISMATCH`), storing permanent `s3key:<key>` references in S3/Cloudflare R2 (resolved to fresh 15-minute presigned URLs on admin read) or bounded data-URI thumbnails.
+### 2. Multi-Format Assessments, Bulk Import & Sandboxed Coding
+- **5 Question Formats:** `mcq_single`, `mcq_multi` (partial credit), `short_answer` (keyword auto-grading or rubric-based manual grading), `coding` (Python, JavaScript, Java, C++), and `exercise_upload` (notes + bounded file attachment).
+- **Deterministic Question Pools & Shuffling:** Optional `pool_size` and `shuffle_options` per exam, with strict server-side stripping of answer keys and hidden test cases before serving student payloads.
+- **Admin Pending Grading Queue:** Review subjective written answers and uploaded exercises side-by-side with the candidate's proctoring timeline (`GET /admin/grading/pending`, `POST /admin/attempts/<id>/grade`).
+- **4-Format Bulk Importer:** Drag-and-drop import wizard (`POST /admin/exams/import/preview` & `/import`) supporting **CSV** (UTF-8 BOM / Excel-ready), **JSON**, **IMS QTI 2.1/3.0 XML**, and **Moodle XML** with XXE/DOCTYPE protection, downloadable templates, row-level validation preview, and `409 ONGOING_ATTEMPTS` protection.
+- **Sandboxed Code Auto-Grader:** Pluggable execution engine (`Judge0 CE`, `Piston`, or hardened env-scrubbed local dev sandbox with Python `-I` + Node.js, strict timeouts, and output caps). Students test against sample cases live (`POST /attempts/<id>/run-code`); submissions grade proportionally against sample + hidden test cases with hidden outputs redacted from student responses.
 
-### Scoring, Flags & Automatic Termination
-
-| Score / Rule | Outcome |
-| :--- | :--- |
-| `0–4` | Clean (`COMPLETED`) |
-| `5–7` | `WARNING` banner |
-| `8–11` | `WARNING_YELLOW` (marked **`FLAGGED`** on completion) |
-| `12–14` | `FINAL_WARNING` (marked **`FLAGGED`** on completion) |
-| `>= 15` | **`TERMINATED`** immediately (`ended_at = NOW()`) |
-| `2x PHONE_DETECTED`, `2x MULTIPLE_FACES`, `>= 3` fullscreen exits / `FULLSCREEN_TERMINATED`, or repeated `FACE_MISMATCH` | **`TERMINATED`** immediately with persisted reason |
-| Zero frames or `< expected` frame density (`MIN_FRAME_COVERAGE_SECONDS_PER_FRAME=15`) | Marked **`FLAGGED`** (`LOW_TELEMETRY_COVERAGE`) |
-
-### Admin Console, Exam Builder & Proctor Review
-- **Server-side paginated session monitoring** (`GET /admin/attempts?limit=25&offset=0&status=&search=` with `X-Total-Count`), auto-refresh, telemetry frame count badges, **Flag Abandoned**, and formula-injection-safe **CSV Export** (`GET /admin/attempts/export`).
-- **Full Multi-Question Exam Builder:** create, edit, and archive assessments (`GET/POST /admin/exams`, `GET/PUT/DELETE /admin/exams/<exam_id>`) with dynamic questions (2–6 options each) and live `ONGOING` attempt conflict protection (`409 ONGOING_ATTEMPTS`).
-- **Proctor Review & Override workflow:** inspect chronological violation timelines, view/print annotated evidence snapshots, and record audited review decisions (`POST /admin/attempts/<id>/review` -> `reviewed_by`, `reviewed_at`, `review_note`).
+### 3. Enterprise B2B Extensibility, LMS Integration & Privacy
+- **Proctoring-as-a-Service (JS SDK + Signed Webhooks):** Zero-dependency embeddable browser SDK (`GET /sdk/secureexam-proctor.js`), SHA-256 Partner API keys (`POST /api/v1/partner/sessions`), cross-partner isolated reports, timing-safe **HMAC-SHA256 webhooks** (`session.flagged`, `session.terminated`, `report.ready`), and signed public shareable audit reports (`/report/:token`).
+- **LMS Integration (LTI 1.3):** RFC 7517 RS256 Tool JWKS (`GET /lti/jwks`), OIDC login initiation (`GET/POST /lti/login`) with single-use state/nonce anti-replay, RS256/JWKS launch verification (`POST /lti/launch`) with SSO user provisioning, and **Assignment & Grade Services (AGS)** OAuth2 score passback.
+- **Multi-Tenancy, GDPR Retention & Tamper-Evident Seals:** Organization workspaces & branding (`/admin/organizations`, `/tenant/branding`), audited biometric consent (`POST /attempts/<id>/consent`), dry-run & live retention purging (`POST /admin/privacy/purge-expired` for expired snapshots & face embeddings), and canonical **HMAC-SHA256 Integrity Certificates** (`/admin/attempt/<id>/certificate` & `/public/verify-certificate`).
 
 ---
 
-## Engineering Trade-offs
+## Risk Scoring & Enforcement Policy
 
-- **Raw parameterized SQL + fork-safe `ThreadedConnectionPool` over an ORM:** Predictable query plans, PID-aware pool re-initialization across Gunicorn worker forks, advisory-locked idempotent migrations (`pg_advisory_xact_lock`), and row-level locking (`SELECT ... FOR UPDATE`) for atomic risk-score evaluation.
-- **Redis-backed `StateStore` & Sliding-Window Rate Limiter with In-Memory fallback:** Uses `RedisStateStore` and `RedisSlidingWindowRateLimiter` when `REDIS_URL` is configured (enabling multi-worker `GUNICORN_WORKERS=2+` scaling), while falling back cleanly to a bounded LRU/TTL `InMemoryStateStore` for zero-dependency single-worker local runs.
-- **Batched telemetry writes:** Flushes initial webcam proof immediately on frame 1 and batches subsequent frame counts every 15 seconds (`flush_attempt_telemetry`), cutting PostgreSQL write amplification by ~10x during active exams.
-- **Headless container security:** `python:3.12-slim` with `opencv-python-headless`, CPU-only PyTorch, minimal shared libraries, non-root `appuser` (UID `10001`), writable ML cache directories, non-root `nginxinc/nginx-unprivileged:1.27-alpine` frontend (port `8080`), `.dockerignore` hygiene, and strict `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, and HSTS (Vercel) headers.
+| Score / Rule | Outcome |
+| :--- | :--- |
+| `0 – 9 pts` | Clean (`COMPLETED`) |
+| `10 – 17 pts` | `WARNING` banner — still finishes as **`COMPLETED`** |
+| `18 – 23 pts` | `WARNING_YELLOW` — marked **`FLAGGED`** for Admin Review on submit |
+| `24 – 29 pts` | `FINAL_WARNING` — marked **`FLAGGED`** for Admin Review on submit |
+| `>= 30 pts` *(hard risk score)* | **`TERMINATED`** immediately (`ended_at = NOW()`) |
+| Repeat hard breaches (`2x PHONE_DETECTED`, `2x MULTIPLE_FACES`, `>= 3` fullscreen exits, repeated `FACE_MISMATCH`) | **`TERMINATED`** immediately with persisted reason |
+| Soft posture/gaze signals only (`LOOKING_*`, `GAZE_*`, `NO_FACE`) | **Never auto-terminates** — captures snapshots & flags for human review |
+| Zero / low webcam frame coverage (`MIN_FRAME_COVERAGE_SECONDS_PER_FRAME=15`) | Marked **`FLAGGED`** (`LOW_TELEMETRY_COVERAGE`) |
 
 ---
 
@@ -73,116 +79,90 @@ flowchart LR
 
 ```text
 backend/
-  app.py                    # Flask app factory, CORS, security headers, /health, /ready
-  config.py                 # Env-driven Config + proctoring profiles (relaxed/balanced/strict)
-  schemas.py                # Input validation, 8+ char password rule & base64 image decoding
+  app.py                      # Flask app factory, CORS, security headers, /health, /ready
+  config.py                   # Env-driven Config, proctoring profiles & threshold tiers
+  schemas.py                  # Request validation, base64 decoding & edge heartbeat schemas
+  requirements.txt            # Full AI stack (MediaPipe + YOLO11 + DeepFace + PyTorch)
+  requirements-render-free.txt # 512 MB Render Free stack (Flask + LTI + MediaPipe FaceMesh)
+  requirements-lite.txt       # Minimal CI/512 MB Haar fallback stack
   db/
-    schema.sql              # Idempotent PostgreSQL schema, FKs, revoked_tokens & event_weights
-    migrate.py              # Advisory-locked schema initializer & default exam seeder
-    connection.py           # Fork-safe ThreadedConnectionPool + db_cursor() context manager
-    users.py                # User CRUD + non-production demo account seeding
-    attempts.py             # Paginated attempts, telemetry batching, persisted flag_reason & reviews
-    events.py               # Atomic log_event_and_evaluate() using SELECT ... FOR UPDATE
+    schema.sql, migrate.py    # Idempotent PostgreSQL 16 schema + advisory-locked migrations
+    connection.py             # Fork-safe ThreadedConnectionPool with keepalives & stale-socket eviction
+    users.py, attempts.py, events.py
   proctoring/
-    face.py                 # Thread-local MediaPipe FaceMesh, 3D PnP pitch, EAR liveness & quality
-    face_auth.py            # DeepFace Facenet512 (BGR) embeddings + honest lite-mode handling
-    phone.py                # YOLO11 prohibited-object / mobile phone detection
+    face.py                   # Thread-local MediaPipe FaceMesh, 3D PnP pitch, EMA baseline, EAR liveness
+    face_auth.py              # DeepFace Facenet512 (BGR) embeddings + honest lite-mode reporting
+    phone.py                  # YOLO11 prohibited-object / mobile phone detector
   services/
-    auth_service.py         # PyJWT HS256 tokens, JTI revocation, @require_auth / @require_role
-    exam_service.py         # PostgreSQL-backed exam CRUD, caching & defensive server grading
-    proctoring_service.py   # Frame analysis orchestration, batched heartbeats & evidence capture
-    rate_limiter.py         # Redis & in-memory sliding-window rate limiters
-    scoring_service.py      # Risk thresholds, fullscreen/repeat termination rules & summaries
-    state_store.py          # RedisStateStore + bounded LRU/TTL InMemoryStateStore
-    storage_service.py      # S3/R2 s3key storage with on-read presigning + data-URI fallback
+    auth_service.py           # PyJWT HS256 auth, JTI revocation, @require_auth / @require_role
+    exam_service.py           # Multi-type exam CRUD, pooling, stripping & weighted grading
+    import_service.py         # CSV, JSON, IMS QTI & Moodle XML parser with XXE defense
+    code_runner.py            # Judge0 CE, Piston & hardened env-scrubbed local dev sandbox
+    partner_service.py        # Partner API keys, HMAC-SHA256 webhooks & shared report tokens
+    lti_service.py            # LTI 1.3 RS256 JWKS, OIDC state/nonce, launch & AGS grade passback
+    tenant_service.py         # Multi-tenant organizations & branding
+    privacy_service.py        # Biometric consent audit, GDPR/FERPA purge & signed certificates
+    demo_service.py           # 1-click recruiter demo seeding & photorealistic demo snapshots
+    proctoring_service.py     # Dwell filtering, baseline EMA, rolling soft window & evidence capture
+    scoring_service.py, state_store.py, rate_limiter.py, storage_service.py
   routes/
-    auth.py, exam.py, face_auth.py, frontend_events.py, proctoring.py, admin.py
-  tests/
-    smoke_test.py           # Unit, auth/RBAC, Redis/InMemory StateStore, live DB & concurrency tests
-    test_security_and_proctoring.py # Self-contained security, anti-cheat, Redis, CV/liveness & admin tests
+    auth.py, exam.py, face_auth.py, frontend_events.py, proctoring.py, admin.py, partner.py, lti.py, tenant.py
+  static/
+    secureexam-proctor.js     # Zero-dependency embeddable browser Proctoring SDK
+    demo_snapshots/           # Photorealistic demo evidence snapshots
+  tests/                      # 112+ automated unit, security, CV, coding, SDK, LTI & live DB tests
 frontend/
-  src/pages/                # Login, FaceVerify, Exam, AdminDashboard, AttemptDetails
-  src/components/           # AppHeader, ConfirmDialog, Icons, ProtectedRoute, StatusBadge, Timer, Webcam
-  src/config/               # api.js (centralized fetch wrapper & error normalization)
-  src/utils/                # auth.js, monitor.js, clipboard.js, fullscreen.js, edgeVision.js
-  src/test/                 # Vitest + RTL suite (Login, FaceVerify, Timer, Exam, AdminDashboard, AttemptDetails)
-docker-compose.yml          # PostgreSQL 16 + Redis 7 + Multi-Worker Backend + Nginx Frontend
-render.yaml                 # Render Blueprint for production API + PostgreSQL
+  src/pages/                  # Landing, Login, FaceVerify, Exam, AdminDashboard, AttemptDetails, SharedReport, LtiCallback
+  src/components/             # AppHeader, CodeEditor, ExamImportModal, PartnerIntegrationsModal, LtiPlatformsModal, OrgGovernanceModal, Webcam, Timer
+  src/utils/                  # auth.js, monitor.js, clipboard.js, fullscreen.js, edgeVision.js
+  src/test/                   # 47 Vitest + React Testing Library tests across 12 suites
+  public/demo/                # Cropped silent H.264 webcam demo loops for the Landing Page
+scripts/
+  deploy_hf_space.ps1         # 1-command Docker push helper for Hugging Face Spaces
+docker-compose.yml            # PostgreSQL 16 + Redis 7 + Multi-Worker Backend + Nginx Frontend
+render.yaml                   # Render Blueprint configuration
+DEPLOYMENT.md                 # Full Render + Neon + Vercel & Docker deployment guide
 ```
-
----
-
-## Quick Start (Docker Compose — Recommended)
-
-Starts **PostgreSQL 16**, **Redis 7**, **Flask/Gunicorn Backend** (`2` workers x `4` threads), and **Nginx Frontend**:
-
-```bash
-docker compose up --build
-```
-
-- Frontend: `http://localhost:3000`
-- Backend Health: `http://localhost:5000/health`
-- Backend Readiness: `http://localhost:5000/ready`
-
-*(Tip: For a fast lightweight build without TensorFlow/PyTorch, run `REQUIREMENTS_FILE=requirements-lite.txt docker compose up --build`.)*
 
 ---
 
 ## Quick Start (Local Development)
 
-### 1. Configure Environment
-Copy `backend/.env.example` -> `backend/.env` and `frontend/.env.example` -> `frontend/.env`.
-Set at minimum in `backend/.env`:
-- `DATABASE_URL=postgresql://postgres:your-password@localhost:5432/exam_proctoring`
-- `JWT_SECRET_KEY=<32+ character random secret>`
-- `REDIS_URL=redis://localhost:6379/0` *(optional locally; falls back to `InMemoryStateStore` if omitted)*
-
-### 2. Backend (Python 3.12)
-
-**Linux / macOS:**
+### Option A — Docker Compose (Recommended)
 ```bash
-cd backend
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt   # or requirements-lite.txt for lightweight dev
-python -m db.migrate
-python app.py
+docker compose up --build
 ```
+- Frontend: `http://localhost:3000` · Backend Health: `http://localhost:5000/health`
 
-**Windows PowerShell:**
-```powershell
-cd backend
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python -m db.migrate
-python app.py
-```
-
-### 3. Frontend (Node.js 22)
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-### Demo Accounts (seeded when `SEED_DEMO_USERS=true` outside production)
-- **Student:** `student@example.com` / `exam123` *(new registrations require 8+ character passwords)*
-- **Admin:** `admin@example.com` / `admin123`
-- Note: The demo quick-fill card on `/login` is only rendered during local `npm run dev` (or when `VITE_SHOW_DEMO_CREDENTIALS=true`), never in default production builds.
+### Option B — Local Python 3.12 + Node.js 22 + PostgreSQL 16
+1. Copy `backend/.env.example` → `backend/.env` and `frontend/.env.example` → `frontend/.env`, and set `DATABASE_URL` + a 32+ char `JWT_SECRET_KEY` in `backend/.env`.
+2. **Backend (Windows PowerShell):**
+   ```powershell
+   cd backend
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+   .\.venv\Scripts\python.exe -m db.migrate
+   .\.venv\Scripts\python.exe app.py
+   ```
+3. **Frontend:**
+   ```powershell
+   cd frontend
+   npm install
+   npm run dev
+   ```
+4. Open **http://localhost:5173** and use the 1-click demo buttons on the landing page (or sign in at `/login` with `student@example.com` / `exam123` or `admin@example.com` / `admin123`).
 
 ---
 
-## Running Linting & Tests
+## Running Automated Tests & Linting
 
 ```bash
-# Backend lint & test suite
-pip install -r backend/requirements-lite.txt -r backend/requirements-dev.txt
+# Backend (112+ tests + Ruff lint)
 ruff check backend/
-PYTHONPATH=backend python -m db.migrate
 PYTHONPATH=backend pytest -v backend/tests/
 
-# Frontend lint, unit tests & production build
+# Frontend (47 tests + ESLint + Vite production build)
 npm --prefix frontend ci
 npm --prefix frontend run lint
 npm --prefix frontend test
@@ -191,10 +171,8 @@ npm --prefix frontend run build
 
 ---
 
-## Key API Endpoints
+## Deployment
 
-- **Health & Readiness:** `GET /health` · `GET /ready`
-- **Authentication:** `POST /auth/register` · `POST /auth/login` · `POST /auth/logout` · `POST /auth/refresh` · `GET /auth/me`
-- **Student Exam Flow:** `GET /exams` · `GET /exams/<exam_id>/questions` · `POST /start-exam` · `GET /attempts/active` · `PUT /attempts/<id>/answers` · `POST /end-exam`
-- **AI Proctoring & Telemetry:** `POST /capture-face` · `POST /analyze-frame` · `POST /log-event`
-- **Admin & Audit:** `GET /admin/attempts` · `GET /admin/attempts/export` · `POST /admin/attempts/flag-abandoned` · `GET /admin/attempt/<id>/details` · `POST /admin/attempts/<id>/review` · `GET/POST /admin/exams` · `GET/PUT/DELETE /admin/exams/<exam_id>`
+See **[DEPLOYMENT.md](./DEPLOYMENT.md)** for full step-by-step instructions covering:
+- **Free Production Stack:** Neon PostgreSQL 16 + Render Free (`requirements-render-free.txt`) + Vercel
+- **Full-AI Production Stack (2 GB+ RAM):** Render Standard / Docker + PostgreSQL 16 + Redis 7 + S3/R2
