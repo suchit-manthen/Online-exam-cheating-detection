@@ -55,7 +55,7 @@ Browser (HTTPS + Webcam)
 | **Runtime** | `Python 3` (`3.12.7`) |
 | **Build Command (Full AI — 2 GB+ RAM)** | `pip install --upgrade pip && pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision && pip install -r requirements.txt && (pip uninstall -y opencv-python opencv-contrib-python || true) && pip install --no-deps --force-reinstall "opencv-contrib-python-headless>=4.10,<4.12"` |
 | **Build Command (Lite — 512 MB Free/Starter)** | `pip install --upgrade pip && pip install -r requirements-lite.txt` |
-| **Start Command** | `gunicorn app:app --bind 0.0.0.0:$PORT --workers ${GUNICORN_WORKERS:-1} --threads ${GUNICORN_THREADS:-4} --timeout 120` |
+| **Start Command** | `gunicorn app:app --bind 0.0.0.0:$PORT --workers ${GUNICORN_WORKERS:-1} --threads ${GUNICORN_THREADS:-4} --timeout 180` |
 | **Health Check Path** | `/health` |
 
 > **Worker Sizing (`GUNICORN_WORKERS` & `REDIS_URL`):**
@@ -73,9 +73,13 @@ Browser (HTTPS + Webcam)
 | `JWT_ISSUER` | No | `secureexam-api` |
 | `JWT_EXPIRY_MINUTES` | No | `120` |
 | `CORS_ORIGINS` | Yes | `https://<your-vercel-domain>.vercel.app` *(exact origin, no trailing slash)* |
+| `FRONTEND_BASE_URL` | Yes | `https://<your-vercel-domain>.vercel.app` *(used for LTI 1.3 SSO callback redirects)* |
 | `TRUST_PROXY_COUNT` | Yes | `1` |
 | `AUTO_INIT_SCHEMA` | Yes | `true` *(runs idempotent `backend/db/schema.sql` under advisory lock on boot)* |
-| `SEED_DEMO_USERS` | No | `false` *(never expose weak demo accounts in production)* |
+| `SEED_DEMO_USERS` | No | `false` *(leave `false`; `ENABLE_DEMO_MODE=true` safely seeds portfolio demo accounts/sessions)* |
+| `ENABLE_DEMO_MODE` | No | `true` *(enables 1-click Student/Admin/Report demo & Demo Camera on public portfolio; set `false` for strict production)* |
+| `ALLOW_LOCAL_CODE_SANDBOX` | No | `true` *(for portfolio demo when `PISTON_URL`/`JUDGE0_URL` are unset; set `false` with Judge0/Piston in multi-tenant prod)* |
+| `PISTON_URL` / `JUDGE0_URL` | Optional | External isolated sandbox URL for multi-language (`python`, `javascript`, `java`, `cpp`) code grading |
 | `REDIS_URL` | Optional | `redis://...` or `rediss://...` *(enables `RedisStateStore` & distributed rate limiting)* |
 | `GUNICORN_WORKERS` | No | `1` *(set `2` when `REDIS_URL` is configured on 2 GB+ plans)* |
 | `GUNICORN_THREADS` | No | `4` |
@@ -85,12 +89,17 @@ Browser (HTTPS + Webcam)
 | `ENABLE_FACE_ANALYSIS` | No | `true` |
 | `ENABLE_PHONE_DETECTION` | No | `true` *(set `false` on 512 MB Starter/Free tier)* |
 | `ENABLE_FACE_IDENTITY` | No | `true` *(in 512 MB lite mode without DeepFace, reports `unavailable_lite_mode` honestly)* |
-| `TERMINATION_SCORE_THRESHOLD` | No | `15` |
+| `WARNING_SCORE_THRESHOLD` | No | `10` |
+| `FLAG_SCORE_THRESHOLD` | No | `18` |
+| `FINAL_WARNING_SCORE_THRESHOLD` | No | `24` |
+| `TERMINATION_SCORE_THRESHOLD` | No | `30` |
+| `PHONE_REPEAT_LIMIT` | No | `2` |
+| `MULTIPLE_FACES_REPEAT_LIMIT` | No | `2` |
 | `ABANDONED_TIMEOUT_MINUTES` | No | `5` |
 | `EXAM_DEADLINE_GRACE_SECONDS` | No | `60` |
 | `MAX_ATTEMPTS_PER_EXAM` | No | `5` |
 | `MIN_FRAME_COVERAGE_SECONDS_PER_FRAME` | No | `15` |
-| `MAX_EVIDENCE_SNAPSHOTS` | No | `5` |
+| `MAX_EVIDENCE_SNAPSHOTS` | No | `25` |
 | `S3_BUCKET` | Optional | *(Cloudflare R2 / AWS S3 bucket name for violation snapshots)* |
 | `S3_REGION` | Optional | `auto` *(or AWS region such as `us-east-1`)* |
 | `S3_ENDPOINT_URL` | Optional | `https://<account_id>.r2.cloudflarestorage.com` |

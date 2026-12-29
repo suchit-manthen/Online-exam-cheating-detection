@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { apiRequest } from "../config/api";
 import { setAuth } from "../utils/auth";
@@ -14,13 +14,10 @@ const NAV_LINKS = [
   { id: "architecture", label: "Architecture" },
 ];
 
-/* Base geometry of the face-mesh wireframe (SVG viewBox 0 0 260 200). */
-const IRIS_L = { x: 107, y: 86 };
-const IRIS_R = { x: 153, y: 86 };
-
 const SCENARIOS = {
   reading: {
     label: "Normal Reading",
+    video: "/demo/normal-reading.mp4",
     tone: "ok",
     badge: "CLEAN · 0 / 30 PTS",
     yaw: "+0.03 (CENTER)",
@@ -28,12 +25,13 @@ const SCENARIOS = {
     dwell: "0.0s / 3.0s",
     tier: "NONE",
     verdict: "Normal reading across screen options — gaze suppressed while the candidate interacts with the UI.",
-    status: "Move cursor to test tracking",
+    status: "Live webcam · EMA baseline locked",
     flag: "UI_ACTIVE: true",
-    pose: { tx: 0, ty: 0, ix: -2, iy: 0 },
+    activeWindow: null,
   },
   scratch: {
     label: "Head Scratch (2.5s)",
+    video: "/demo/head-scratch.mp4",
     tone: "ok",
     badge: "FILTERED · 0 / 30 PTS",
     yaw: "OCCLUDED",
@@ -43,10 +41,11 @@ const SCENARIOS = {
     verdict: "Hand-over-face lasted 2.5s (< 4.0s NO_FACE dwell). Zero penalty logged; quiet identity re-check queued.",
     status: "Brief occlusion filtered cleanly",
     flag: "UI_ACTIVE: false",
-    pose: { tx: 0, ty: 2, ix: 0, iy: 0 },
+    activeWindow: [1.0, 5.0],
   },
   lookaway: {
     label: "Look Away (4s)",
+    video: "/demo/look-away.mp4",
     tone: "warn",
     badge: "SOFT LOG · +2 PTS",
     yaw: "+0.22 (LOOKING_LEFT)",
@@ -56,10 +55,11 @@ const SCENARIOS = {
     verdict: "Sustained look-away > 3.0s. Snapshot captured for admin review — soft signals never auto-terminate.",
     status: "Snapshot saved · 1 in 5m window",
     flag: "UI_ACTIVE: false",
-    pose: { tx: 14, ty: 2, ix: 6, iy: 0 },
+    activeWindow: [1.0, 6.4],
   },
   phone: {
     label: "Phone on Screen",
+    video: "/demo/phone-detected.mp4",
     tone: "err",
     badge: "HARD BREACH · +5 PTS",
     yaw: "+0.06 (DOWN)",
@@ -69,7 +69,7 @@ const SCENARIOS = {
     verdict: "YOLO11 detected a cell phone (conf 0.91). Snapshot saved + HMAC-signed webhook dispatched to the partner LMS.",
     status: "PHONE_DETECTED · Evidence stored",
     flag: "WEBHOOK: FIRED",
-    pose: { tx: 2, ty: 6, ix: 3, iy: 2.5 },
+    activeWindow: [1.1, 5.1],
   },
 };
 
@@ -133,8 +133,6 @@ const PIPELINE = [
   { n: "04", tag: "AUDIT & DATA", title: "Postgres 16 + Redis", sub: "S3 · webhooks · HMAC seals" },
 ];
 
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-
 const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
   typeof window.matchMedia === "function" &&
@@ -156,107 +154,44 @@ const friendlyError = (err, fallback) => {
 };
 
 /* -------------------------------------------------------------------------- */
-/* Telemetry stage                                                            */
+/* Telemetry stage (real cropped webcam demo videos + synced AI HUD)          */
 /* -------------------------------------------------------------------------- */
 
 function TelemetryStage() {
   const [scenario, setScenario] = useState("reading");
+  const [videoTime, setVideoTime] = useState(0);
+  const videoRef = useRef(null);
   const s = SCENARIOS[scenario];
 
-  const viewportRef = useRef(null);
-  const meshRef = useRef(null);
-  const irisLRef = useRef(null);
-  const irisRRef = useRef(null);
-  const yawRef = useRef(null);
-  const irisReadoutRef = useRef(null);
-  const scenarioRef = useRef(scenario);
-  const anim = useRef({
-    cur: { ...SCENARIOS.reading.pose },
-    tgt: { ...SCENARIOS.reading.pose },
-    raf: 0,
-  });
-
-  const applyPose = useCallback((p) => {
-    meshRef.current?.setAttribute("transform", `translate(${p.tx.toFixed(2)} ${p.ty.toFixed(2)})`);
-    if (irisLRef.current) {
-      irisLRef.current.setAttribute("cx", (IRIS_L.x + p.ix).toFixed(2));
-      irisLRef.current.setAttribute("cy", (IRIS_L.y + p.iy).toFixed(2));
-    }
-    if (irisRRef.current) {
-      irisRRef.current.setAttribute("cx", (IRIS_R.x + p.ix).toFixed(2));
-      irisRRef.current.setAttribute("cy", (IRIS_R.y + p.iy).toFixed(2));
-    }
-  }, []);
-
-  const kick = useCallback(() => {
-    const a = anim.current;
-    if (prefersReducedMotion() || typeof window.requestAnimationFrame !== "function") {
-      a.cur = { ...a.tgt };
-      applyPose(a.cur);
-      return;
-    }
-    if (a.raf) return;
-    const step = () => {
-      let settled = true;
-      for (const key of ["tx", "ty", "ix", "iy"]) {
-        const d = a.tgt[key] - a.cur[key];
-        if (Math.abs(d) > 0.02) settled = false;
-        a.cur[key] += d * 0.16;
-      }
-      if (settled) {
-        a.cur = { ...a.tgt };
-        applyPose(a.cur);
-        a.raf = 0;
-        return;
-      }
-      applyPose(a.cur);
-      a.raf = window.requestAnimationFrame(step);
-    };
-    a.raf = window.requestAnimationFrame(step);
-  }, [applyPose]);
-
-  useEffect(() => {
-    scenarioRef.current = scenario;
-    anim.current.tgt = { ...SCENARIOS[scenario].pose };
-    kick();
-  }, [scenario, kick]);
-
-  useEffect(() => {
-    const a = anim.current;
-    return () => {
-      if (a.raf && typeof window.cancelAnimationFrame === "function") {
-        window.cancelAnimationFrame(a.raf);
-      }
-      a.raf = 0;
-    };
-  }, []);
-
-  const handlePointerMove = (e) => {
-    if (scenarioRef.current !== "reading" || !viewportRef.current) return;
-    const rect = viewportRef.current.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const nx = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
-    const ny = clamp(((e.clientY - rect.top) / rect.height) * 2 - 1, -1, 1);
-    anim.current.tgt = { tx: nx * 9, ty: ny * 5, ix: nx * 5, iy: ny * 2.5 };
-    kick();
-
-    const yaw = nx * 0.11;
-    if (yawRef.current) {
-      const dir = Math.abs(yaw) < 0.05 ? "CENTER" : yaw > 0 ? "RIGHT" : "LEFT";
-      yawRef.current.textContent = `${yaw >= 0 ? "+" : ""}${yaw.toFixed(2)} (${dir})`;
-    }
-    if (irisReadoutRef.current) {
-      irisReadoutRef.current.textContent = `${(0.5 + nx * 0.16).toFixed(2)} (ON-SCREEN)`;
-    }
+  const handleSelectScenario = (key) => {
+    setScenario(key);
+    setVideoTime(0);
   };
 
-  const handlePointerLeave = () => {
-    if (scenarioRef.current !== "reading") return;
-    anim.current.tgt = { ...SCENARIOS.reading.pose };
-    kick();
-    if (yawRef.current) yawRef.current.textContent = SCENARIOS.reading.yaw;
-    if (irisReadoutRef.current) irisReadoutRef.current.textContent = SCENARIOS.reading.iris;
-  };
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.currentTime = 0;
+    const playPromise = vid.play?.();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        // Autoplay may be suppressed in headless/test environments
+      });
+    }
+  }, [scenario]);
+
+  const inActiveWindow = (() => {
+    if (!s.activeWindow) return false;
+    const [start, end] = s.activeWindow;
+    return videoTime >= start && videoTime <= end;
+  })();
+
+  const reticleTone =
+    scenario === "phone" && inActiveWindow
+      ? "err"
+      : (scenario === "lookaway" || scenario === "scratch") && inActiveWindow
+      ? "warn"
+      : "ok";
 
   return (
     <div className="lp-stage" data-scenario={scenario} data-testid="telemetry-stage">
@@ -271,75 +206,69 @@ function TelemetryStage() {
         </span>
       </div>
 
-      <div
-        className="lp-stage__viewport"
-        ref={viewportRef}
-        onPointerMove={handlePointerMove}
-        onPointerLeave={handlePointerLeave}
-      >
+      <div className="lp-stage__viewport">
         <div className="lp-monitor">
+          <video
+            key={s.video}
+            ref={videoRef}
+            className="lp-monitor__video"
+            src={s.video}
+            poster="/demo/poster.jpg"
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="auto"
+            aria-label={`Demo webcam feed showing ${s.label.toLowerCase()} scenario`}
+            onTimeUpdate={(e) => setVideoTime(e.currentTarget.currentTime || 0)}
+          />
+
+          <div className="lp-monitor__vignette" aria-hidden="true" />
           <div className="lp-monitor__scan" aria-hidden="true" />
-          <span className="lp-monitor__corner lp-monitor__corner--tl">CAM 640×480</span>
+
+          <span className="lp-monitor__corner lp-monitor__corner--tl">CAM 640×376</span>
           <span className="lp-monitor__corner lp-monitor__corner--tr">EMA LOCKED</span>
-          <svg
-            className="lp-monitor__svg"
-            viewBox="0 0 260 200"
-            role="img"
-            aria-label="Interactive MediaPipe face-mesh telemetry wireframe"
+
+          {/* Clean architectural face-tracking corner reticle over real candidate face */}
+          <div
+            className={`lp-face-reticle lp-face-reticle--${reticleTone}`}
+            aria-hidden="true"
           >
-            <g className="lp-reticle">
-              <line x1="130" y1="14" x2="130" y2="186" />
-              <line x1="20" y1="100" x2="240" y2="100" />
-              <path d="M24 30 V20 H34 M226 20 H236 V30 M236 170 V180 H226 M34 180 H24 V170" />
-            </g>
-            <g ref={meshRef} className="lp-mesh">
-              <path
-                className="lp-mesh__contour"
-                d="M130,34 C162,34 182,58 182,96 C182,132 161,164 130,170 C99,164 78,132 78,96 C78,58 98,34 130,34 Z"
-              />
-              <polyline className="lp-mesh__wire" points="84,88 106,104 130,108 154,104 176,88" />
-              <polyline className="lp-mesh__wire" points="92,132 130,142 168,132" />
-              <polyline className="lp-mesh__wire" points="80,96 106,104 92,132 114,134" />
-              <polyline className="lp-mesh__wire" points="180,96 154,104 168,132 146,134" />
-              <polyline className="lp-mesh__wire" points="98,52 107,79 130,62 153,79 162,52" />
-              <line className="lp-mesh__axis" x1="130" y1="42" x2="130" y2="164" />
-              <polyline className="lp-mesh__nose" points="130,78 126,108 134,108" />
-              <ellipse className="lp-mesh__eye" cx="107" cy="86" rx="14" ry="7" />
-              <ellipse className="lp-mesh__eye" cx="153" cy="86" rx="14" ry="7" />
-              <circle ref={irisLRef} className="lp-mesh__iris" cx={IRIS_L.x - 2} cy={IRIS_L.y} r="3.6" />
-              <circle ref={irisRRef} className="lp-mesh__iris" cx={IRIS_R.x - 2} cy={IRIS_R.y} r="3.6" />
-              <path className="lp-mesh__mouth" d="M114,134 Q130,141 146,134" />
-              <circle className="lp-mesh__pt" cx="80" cy="96" r="2.2" />
-              <circle className="lp-mesh__pt" cx="180" cy="96" r="2.2" />
-              <circle className="lp-mesh__pt" cx="130" cy="170" r="2.2" />
-              <circle className="lp-mesh__pt" cx="130" cy="34" r="2.2" />
-              <circle className="lp-mesh__pt lp-mesh__pt--nose" cx="130" cy="108" r="2.6" />
-            </g>
+            <span className="lp-face-reticle__c lp-face-reticle__c--tl" />
+            <span className="lp-face-reticle__c lp-face-reticle__c--tr" />
+            <span className="lp-face-reticle__c lp-face-reticle__c--bl" />
+            <span className="lp-face-reticle__c lp-face-reticle__c--br" />
+          </div>
 
-            {scenario === "scratch" && (
-              <g className="lp-overlay lp-overlay--hand" data-testid="hand-overlay">
-                <rect x="86" y="54" width="88" height="92" rx="14" />
-                <text x="130" y="96" textAnchor="middle" className="lp-overlay__title">
-                  OCCLUDED 2.5s
-                </text>
-                <text x="130" y="114" textAnchor="middle" className="lp-overlay__sub">
-                  {"< 4.0s DWELL"}
-                </text>
-              </g>
-            )}
+          {scenario === "scratch" && (
+            <div
+              className={`lp-hud-pill lp-hud-pill--hand ${inActiveWindow ? "is-active" : ""}`}
+              data-testid="hand-overlay"
+            >
+              <strong>OCCLUDED 2.5s</strong>
+              <span>{"< 4.0s DWELL · FILTERED"}</span>
+            </div>
+          )}
 
-            {scenario === "phone" && (
-              <g className="lp-overlay lp-overlay--phone" data-testid="phone-overlay">
-                <rect className="lp-bbox" x="170" y="96" width="66" height="90" rx="6" />
-                <rect className="lp-phone" x="184" y="108" width="38" height="66" rx="5" />
-                <rect className="lp-phone__screen" x="188" y="115" width="30" height="48" rx="2" />
-                <rect className="lp-bbox__tag" x="160" y="76" width="94" height="19" rx="3" />
-                <text x="207" y="89" textAnchor="middle" className="lp-bbox__label">
-                  [PHONE 0.91]
-                </text>
-              </g>
-            )}
-          </svg>
+          {scenario === "lookaway" && (
+            <div
+              className={`lp-hud-pill lp-hud-pill--yaw ${inActiveWindow ? "is-active" : ""}`}
+              data-testid="lookaway-overlay"
+            >
+              <strong>LOOKING LEFT</strong>
+              <span>DWELL 4.1s ✓ · SOFT LOG</span>
+            </div>
+          )}
+
+          {scenario === "phone" && (
+            <div
+              className={`lp-phone-bbox ${inActiveWindow ? "is-active" : ""}`}
+              data-testid="phone-overlay"
+            >
+              <span className="lp-phone-bbox__tag">[PHONE 0.91]</span>
+            </div>
+          )}
+
           <div className="lp-monitor__foot">
             <span>{s.status}</span>
             <span className={`lp-tone--${s.tone}`}>{s.flag}</span>
@@ -350,11 +279,11 @@ function TelemetryStage() {
           <dl className="lp-readouts__table">
             <div>
               <dt>HEAD YAW</dt>
-              <dd ref={yawRef}>{s.yaw}</dd>
+              <dd>{s.yaw}</dd>
             </div>
             <div>
               <dt>IRIS RATIO</dt>
-              <dd ref={irisReadoutRef}>{s.iris}</dd>
+              <dd>{s.iris}</dd>
             </div>
             <div>
               <dt>DWELL TIMER</dt>
@@ -381,7 +310,7 @@ function TelemetryStage() {
             type="button"
             className="lp-scenario"
             aria-pressed={scenario === key}
-            onClick={() => setScenario(key)}
+            onClick={() => handleSelectScenario(key)}
           >
             {sc.label}
           </button>

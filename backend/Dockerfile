@@ -15,14 +15,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
     PORT=5000 \
     GUNICORN_THREADS=4 \
-    GUNICORN_TIMEOUT=120
+    GUNICORN_TIMEOUT=180
 
-# Minimal headless runtime shared libraries for OpenCV-headless, MediaPipe, and healthcheck
+# Minimal headless runtime shared libraries for OpenCV-headless, MediaPipe, Node.js JS coding runner, and healthcheck
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libgomp1 \
     libgl1 \
     libegl1 \
+    nodejs \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -56,4 +57,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # Default to GUNICORN_WORKERS=2 when REDIS_URL is configured (or 1 for single-process InMemory fallback),
 # while honoring explicit GUNICORN_WORKERS and GUNICORN_THREADS overrides.
-CMD ["sh", "-c", "WORKERS=\"${GUNICORN_WORKERS:-}\"; if [ -z \"$WORKERS\" ]; then if [ -n \"${REDIS_URL:-}\" ]; then WORKERS=2; else WORKERS=1; fi; fi; exec gunicorn app:app --bind \"0.0.0.0:${PORT:-5000}\" --workers \"$WORKERS\" --threads \"${GUNICORN_THREADS:-4}\" --timeout \"${GUNICORN_TIMEOUT:-120}\""]
+CMD ["sh", "-c", "WORKERS=\"${GUNICORN_WORKERS:-}\"; if [ -z \"$WORKERS\" ]; then if [ -n \"${REDIS_URL:-}\" ]; then WORKERS=2; else WORKERS=1; fi; fi; exec gunicorn app:app --bind \"0.0.0.0:${PORT:-5000}\" --workers \"$WORKERS\" --threads \"${GUNICORN_THREADS:-4}\" --timeout \"${GUNICORN_TIMEOUT:-180}\""]

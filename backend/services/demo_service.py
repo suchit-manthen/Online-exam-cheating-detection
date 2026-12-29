@@ -38,104 +38,103 @@ def is_demo_mode_enabled() -> bool:
     return True
 
 
-def _build_synthetic_cv_frame(event_type: str) -> np.ndarray:
-    """Generate a clean 320x240 BGR synthetic camera preview frame tailored to the event type."""
-    width, height = 320, 240
-    frame = np.full((height, width, 3), (26, 20, 15), dtype=np.uint8)
+DEMO_SNAPSHOTS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "static",
+    "demo_snapshots",
+)
 
-    # Subtle architectural calibration grid
-    for x in range(0, width, 32):
-        cv2.line(frame, (x, 24), (x, height), (42, 34, 26), 1)
-    for y in range(24, height, 32):
-        cv2.line(frame, (0, y), (width, y), (42, 34, 26), 1)
+_SNAPSHOT_ASSET_MAP = {
+    "PHONE_DETECTED": "phone_detected.jpg",
+    "LOOKING_LEFT": "looking_left.jpg",
+    "LOOKING_RIGHT": "looking_left.jpg",
+    "LOOKING_DOWN": "looking_down.jpg",
+    "NO_FACE": "no_face.jpg",
+    "MULTIPLE_FACES": "multiple_faces.jpg",
+    "FACE_MISMATCH": "multiple_faces.jpg",
+}
 
-    # Desk horizon line
-    cv2.line(frame, (0, 198), (width, 198), (64, 54, 46), 1)
 
-    if event_type == "NO_FACE":
-        # Empty workstation silhouette with dashed bounding guide
-        cv2.rectangle(frame, (108, 66), (212, 184), (70, 140, 245), 1, cv2.LINE_AA)
+def _annotate_real_demo_frame(frame: np.ndarray, event_type: str) -> np.ndarray:
+    """Overlay crisp, minimal CV detection brackets onto a real demo webcam frame."""
+    out = frame.copy()
+    h, w = out.shape[:2]
+
+    if event_type == "PHONE_DETECTED":
+        # Exact YOLO11 smartphone region on cropped 640x376 phone_detected.jpg
+        x1, y1 = int(w * 0.74), int(h * 0.74)
+        x2, y2 = int(w * 0.95), int(h * 0.99)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (68, 68, 239), 3, cv2.LINE_AA)
+        tag_y1 = max(28, y1 - 26)
+        cv2.rectangle(out, (x1 - 12, tag_y1), (x2, y1), (50, 50, 220), -1)
         cv2.putText(
-            frame,
-            "NO FACE IN FRAME",
-            (92, 132),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (96, 165, 250),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            frame,
-            "DWELL > 4.0s",
-            (116, 154),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
-            (148, 163, 184),
-            1,
-            cv2.LINE_AA,
-        )
-    elif event_type == "PHONE_DETECTED":
-        # Candidate silhouette + YOLO11 red detection bounding box for handheld phone
-        cv2.ellipse(frame, (145, 118), (34, 44), 0, 0, 360, (95, 110, 130), 2, cv2.LINE_AA)
-        cv2.ellipse(frame, (145, 212), (72, 46), 0, 180, 360, (70, 82, 100), 2, cv2.LINE_AA)
-        # Handheld device + YOLO bounding box
-        cv2.rectangle(frame, (214, 118), (254, 182), (48, 56, 72), -1)
-        cv2.rectangle(frame, (206, 108), (262, 190), (68, 68, 239), 2, cv2.LINE_AA)
-        cv2.rectangle(frame, (206, 92), (288, 108), (68, 68, 239), -1)
-        cv2.putText(
-            frame,
+            out,
             "PHONE 0.91",
-            (210, 104),
+            (x1 - 6, y1 - 7),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.36,
-            (248, 250, 252),
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    elif event_type in ("LOOKING_LEFT", "LOOKING_RIGHT", "LOOKING_DOWN"):
+        x1, y1 = int(w * 0.32), int(h * 0.08)
+        x2, y2 = int(w * 0.65), int(h * 0.72)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (36, 191, 251), 2, cv2.LINE_AA)
+        label = "YAW -0.24" if event_type != "LOOKING_DOWN" else "PITCH +24.5 DEG"
+        cv2.rectangle(out, (x1, y2), (x1 + 150, min(h - 4, y2 + 24)), (15, 23, 42), -1)
+        cv2.putText(
+            out,
+            label,
+            (x1 + 8, min(h - 9, y2 + 17)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (138, 230, 253),
             1,
             cv2.LINE_AA,
         )
-    elif event_type == "MULTIPLE_FACES":
-        # Primary candidate + secondary person bounding boxes
-        cv2.ellipse(frame, (118, 118), (32, 42), 0, 0, 360, (110, 130, 150), 2, cv2.LINE_AA)
-        cv2.rectangle(frame, (80, 70), (156, 168), (59, 130, 246), 1, cv2.LINE_AA)
-        cv2.ellipse(frame, (226, 112), (28, 36), 0, 0, 360, (100, 115, 135), 2, cv2.LINE_AA)
-        cv2.rectangle(frame, (192, 70), (260, 156), (68, 68, 239), 2, cv2.LINE_AA)
+    elif event_type == "NO_FACE":
+        x1, y1 = int(w * 0.34), int(h * 0.08)
+        x2, y2 = int(w * 0.68), int(h * 0.72)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (36, 191, 251), 2, cv2.LINE_AA)
+        cv2.rectangle(out, (x1, y2), (x1 + 176, min(h - 4, y2 + 24)), (15, 23, 42), -1)
         cv2.putText(
-            frame,
-            "FACES: 2",
-            (196, 64),
+            out,
+            "FACE OCCLUDED",
+            (x1 + 8, min(h - 9, y2 + 17)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
-            (120, 120, 255),
+            0.5,
+            (138, 230, 253),
             1,
             cv2.LINE_AA,
         )
     else:
-        # LOOKING_LEFT / LOOKING_DOWN head-pose wireframe
-        cv2.ellipse(frame, (152, 122), (38, 48), 0, 0, 360, (120, 145, 175), 2, cv2.LINE_AA)
-        cv2.ellipse(frame, (156, 218), (78, 48), 0, 180, 360, (75, 90, 110), 2, cv2.LINE_AA)
-        cv2.rectangle(frame, (108, 68), (196, 176), (38, 179, 245), 1, cv2.LINE_AA)
-        # Yaw / pitch vector arrow
-        end_pt = (84, 122) if event_type == "LOOKING_LEFT" else (152, 184)
-        cv2.arrowedLine(frame, (142, 122), end_pt, (56, 189, 248), 2, tipLength=0.28)
-        metric_text = "YAW -0.25" if event_type == "LOOKING_LEFT" else "PITCH +24.5 DEG"
-        cv2.putText(
-            frame,
-            metric_text,
-            (16, 224),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (56, 189, 248),
-            1,
-            cv2.LINE_AA,
-        )
+        x1, y1 = int(w * 0.34), int(h * 0.08)
+        x2, y2 = int(w * 0.66), int(h * 0.72)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (68, 68, 239), 2, cv2.LINE_AA)
 
+    return out
+
+
+def _build_synthetic_cv_frame(event_type: str) -> np.ndarray:
+    """Load the photorealistic demo webcam frame for event_type (with clean CV fallback)."""
+    asset_name = _SNAPSHOT_ASSET_MAP.get(event_type, "looking_left.jpg")
+    asset_path = os.path.join(DEMO_SNAPSHOTS_DIR, asset_name)
+    if os.path.exists(asset_path):
+        loaded = cv2.imread(asset_path, cv2.IMREAD_COLOR)
+        if loaded is not None and loaded.size > 0:
+            return _annotate_real_demo_frame(loaded, event_type)
+
+    # Lightweight procedural fallback if static demo snapshot files are absent
+    width, height = 320, 240
+    frame = np.full((height, width, 3), (26, 20, 15), dtype=np.uint8)
     cv2.putText(
         frame,
-        "SIMULATED DEMO TELEMETRY",
-        (164, 224),
+        event_type.replace("_", " "),
+        (24, 126),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.32,
-        (148, 163, 184),
+        0.55,
+        (248, 250, 252),
         1,
         cv2.LINE_AA,
     )

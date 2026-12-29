@@ -21,6 +21,7 @@ from routes.partner import partner_bp
 from routes.proctoring import proctoring_bp
 from routes.tenant import tenant_bp
 from schemas import ValidationError
+from services.demo_service import ensure_demo_showcase_data
 from services.proctoring_service import get_ml_capabilities, get_store_stats
 
 warnings.simplefilter("ignore", FutureWarning)
@@ -143,6 +144,11 @@ def create_app(config_class=Config):
                 logger.error("Automatic database schema initialization failed: %s", exc)
         if app.config.get("SEED_DEMO_USERS"):
             ensure_demo_users()
+        if app.config.get("ENABLE_DEMO_MODE"):
+            try:
+                ensure_demo_showcase_data()
+            except Exception as exc:
+                logger.warning("Automatic demo showcase seeding skipped: %s", exc)
 
     @app.route("/", methods=["GET"])
     def index():
